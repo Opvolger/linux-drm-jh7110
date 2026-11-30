@@ -162,7 +162,7 @@ display series gives **KMS/HDMI only, no 3D acceleration**.
 - Firmware `powervr/rogue_36.50.54.182_v1.fw` is not in linux-firmware; get it from
   https://gitlab.freedesktop.org/imagination/linux-firmware/-/raw/powervr/powervr/rogue_36.50.54.182_v1.fw
 - Mesa **26.3** (pvr Vulkan + Zink): Vulkan 1.2, Zink OpenGL 3.2 core / GLES 3.1. Environment:
-  `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1 MESA_VK_DEVICE_SELECT=1010:36054182`. Debian 13 /
+  `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1` (+ `VK_DRIVER_FILES` pointing at the PowerVR ICD). Debian 13 /
   backports (25.2) is too old, so we need to build Mesa ourselves.
 - Vendor fallback (phase C): starfive-tech/linux `JH7110_VisionFive2_6.6.y_devel` / `6.12.y_devel`;
   blobs in github.com/starfive-tech/soft_3rdpart `IMG_GPU/out/img-gpu-powervr-bin-1.19.*.tar.gz`
@@ -286,14 +286,32 @@ How the rendering is wired (important for later sessions):
   ignored → Debian libgbm + our backend → "libgallium-26.3.0.so: cannot open". Removed with
   `sudo setcap -r /usr/bin/kwin_wayland` (undo: `sudo dpkg-reconfigure kwin-wayland`).
   `libcap2-bin` was installed for getcap/setcap.
-- Session environment: `~/.config/plasma-workspace/env/jh7110-mesa.sh`:
+- Session environment: `~/.config/plasma-workspace/env/jh7110-mesa.sh` (since 2026-11-30, see
+  the progress log; before that it also set `KWIN_DRM_DEVICES`, and `jh7110-kwin.sh` set
+  `KWIN_DRM_NO_AMS=1`, both no longer needed with the patched kwin):
   ```sh
-  . /opt/mesa-jh7110/env.sh
-  unset MESA_LOADER_DRIVER_OVERRIDE
-  export KWIN_DRM_DEVICES=/dev/dri/by-path/platform-29400000.display-card
+  case "$(uname -r)" in
+  *-vf2) . /opt/mesa-pvr/env.sh; export MESA_LOADER_DRIVER_OVERRIDE=pvr KWIN_COMPOSE=O2ES ;;
+  *)     . /opt/mesa-jh7110/env.sh; unset MESA_VK_DEVICE_SELECT ;;
+  esac
   ```
-  plus `jh7110-kwin.sh` (`KWIN_DRM_NO_AMS=1`; no longer needed with the patched kwin, see the
-  progress log of 2026-11-30).
+  (`unset MESA_VK_DEVICE_SELECT` only until a Mesa package without it in `env.sh` is installed.)
+- SDDM greeter on Wayland/kwin (since 2026-11-30; Xorg can't start here: two DRM devices →
+  "Cannot run in framebuffer mode"): `/etc/sddm.conf.d/50-jh7110.conf`
+  ```ini
+  [General]
+  DisplayServer=wayland
+  GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=layer-shell,LD_LIBRARY_PATH=/opt/mesa-jh7110/lib,LIBGL_DRIVERS_PATH=/opt/mesa-jh7110/lib/dri,GBM_BACKENDS_PATH=/opt/mesa-jh7110/lib/gbm,VK_DRIVER_FILES=/opt/mesa-jh7110/share/vulkan/icd.d/powervr_mesa_icd.riscv64.json,VK_ADD_LAYER_PATH=/opt/mesa-jh7110/share/vulkan/implicit_layer.d,PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1,PVR_NO_ROBUST_BUFFER_ACCESS=1
+  [Wayland]
+  CompositorCommand=/usr/local/bin/jh7110-sddm-kwin
+  ```
+  with `/usr/local/bin/jh7110-sddm-kwin`:
+  ```sh
+  #!/bin/sh
+  . /opt/mesa-jh7110/env.sh; unset MESA_VK_DEVICE_SELECT
+  exec /usr/bin/kwin_wayland --no-global-shortcuts --no-kactivities --no-lockscreen --locale1 "$@"
+  ```
+  No autologin anymore.
 - Firmware deb rev 2 has an initramfs hook (powervr probes from the initramfs at ~8 s).
 
 ## Performance log (HL2 ToGL build, `d1_canals_01` start, Mesa GALLIUM_HUD fps)
@@ -517,9 +535,10 @@ Everything the project changed on the board, and how to undo it by hand:
 | package `linux-image-7.4.0-rc1-jh7110` | `sudo apt-get purge linux-image-7.4.0-rc1-jh7110` |
 | package `powervr-firmware-jh7110` (+ initramfs hook; initramfs of all kernels rebuilt) | `sudo apt-get purge powervr-firmware-jh7110` (postrm rebuilds the initramfs again) |
 | package `mesa-jh7110` (`/opt/mesa-jh7110`, `/usr/local/bin/mesa-jh7110-run`) | `sudo apt-get purge mesa-jh7110` |
-| `/etc/sddm.conf.d/50-jh7110.conf` (software greeter + autologin Plasma Wayland) | `sudo rm /etc/sddm.conf.d/50-jh7110.conf` |
+| `/etc/sddm.conf.d/50-jh7110.conf` (Wayland greeter on kwin with our Mesa), `/usr/local/bin/jh7110-sddm-kwin` | `sudo rm` both |
+| patched kwin `6.3.6-1+deb13u1+jh71101` (`debs/kwin/`) | `sudo apt-get install --allow-downgrades kwin-wayland/trixie kwin-common/trixie kwin-data/trixie kwin-x11/trixie libkwin6/trixie`, then `sudo /usr/sbin/setcap -r /usr/bin/kwin_wayland` again |
 | `/etc/sysctl.d/50-jh7110-printk.conf` (`kernel.printk = 4 4 1 7`) | `sudo rm /etc/sysctl.d/50-jh7110-printk.conf` |
-| `~/.config/plasma-workspace/env/jh7110-kwin.sh`, `jh7110-mesa.sh` | `rm` them |
+| `~/.config/plasma-workspace/env/jh7110-mesa.sh` (`jh7110-kwin.sh` is now `~/jh7110-kwin.sh.disabled`) | `rm` them |
 | `~/.config/autostart/jh7110-fastfetch.desktop` | `rm` it |
 | `kwin_wayland` file capability `cap_sys_nice` removed | `sudo dpkg-reconfigure kwin-wayland` |
 | test tools installed: `libdrm-tests drm-info kmscube fastfetch mesa-utils vulkan-tools libcap2-bin inxi` | optional: `sudo apt-get purge ...` |
@@ -716,3 +735,17 @@ Newest entry at the bottom. Per entry: date, what was tried, result (✅/❌), w
   fix, and it would claim a blend mode the cursor HW doesn't have.
   The ganboing-jh7110 cache-fix-v1 branch is unrelated (cache coherence; mostly already in 0023/
   0025-0028).
+- **2026-11-30 20:20**: ✅ **No more workarounds in the KDE setup.** SDDM greeter: with the old
+  config removed, Xorg doesn't start ("Cannot run in framebuffer mode. Please specify busIDs":
+  powervr card + verisilicon card). Switched to the Wayland greeter on kwin (`DisplayServer=wayland`,
+  `CompositorCommand=/usr/local/bin/jh7110-sddm-kwin`, our Mesa through `GreeterEnvironment`):
+  greeter on atomic KMS with Zink/PowerVR, no `QT_QUICK_BACKEND=software`, no crash, login →
+  Plasma works. Then dropped `KWIN_DRM_DEVICES` (kwin only opens the display card + the PowerVR
+  render node by itself; it skips the powervr card without outputs) and `MESA_VK_DEVICE_SELECT`
+  (`VK_DRIVER_FILES` already lists only the PowerVR ICD; removed from `mesa/build.sh`'s env.sh for
+  the next Mesa build) in the session and in the greeter: still `Atomic Mode Setting on GPU 0:
+  true`, Zink on PowerVR, no coredumps. Remaining environment: only what points to our Mesa in
+  `/opt` plus `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER` (BXE-4-32 is "unsupported" upstream) and
+  `PVR_NO_ROBUST_BUFFER_ACCESS` (perf). Backups on the board: `~/50-jh7110.conf.bak` (old Xorg
+  greeter + autologin), `~/50-jh7110-wayland.conf.bak`, `~/jh7110-sddm-kwin.bak`,
+  `~/jh7110-mesa.sh.bak`.
