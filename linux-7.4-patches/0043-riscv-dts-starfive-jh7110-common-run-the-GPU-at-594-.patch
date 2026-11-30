@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bas=20Magr=C3=A9?= <bas@opvolger.net>
+Date: Mon, 30 Nov 2026 21:59:54 +0100
+Subject: [PATCH 43/43] riscv: dts: starfive: jh7110-common: run the GPU at 594
+ MHz
+
+gpu_core comes up at 396 MHz (gpu_root 1188 MHz / 3). StarFive's BSP
+(img-rogue sf_7110 sysconfig) clocks the BXE-4-32 at 594 MHz and only
+falls back to 396 MHz on parts that use the 1.25 GHz CPU operating
+points; the operating points in jh7110.dtsi are the 1.5 GHz ones.
+
+On a VisionFive 2 v1.3B this takes Half-Life 2 (Zink on the PowerVR
+Vulkan driver, 1280x720) from 22.3 to 33.0 fps.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/riscv/boot/dts/starfive/jh7110-common.dtsi | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/starfive/jh7110-common.dtsi b/arch/riscv/boot/dts/starfive/jh7110-common.dtsi
+index bfc7ae128..c03c5999e 100644
+--- a/arch/riscv/boot/dts/starfive/jh7110-common.dtsi
++++ b/arch/riscv/boot/dts/starfive/jh7110-common.dtsi
+@@ -251,6 +251,12 @@ phy0: ethernet-phy@0 {
+ 	};
+ };
+ 
++&gpu {
++	/* JH7110 parts with the 1.5 GHz CPU operating points run the GPU at 594 MHz (vendor BSP) */
++	assigned-clocks = <&syscrg JH7110_SYSCLK_GPU_CORE>;
++	assigned-clock-rates = <594000000>;
++};
++
+ &i2c0 {
+ 	clock-frequency = <100000>;
+ 	i2c-sda-hold-time-ns = <300>;
