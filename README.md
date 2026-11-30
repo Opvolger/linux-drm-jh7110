@@ -311,7 +311,7 @@ How the rendering is wired (important for later sessions):
   . /opt/mesa-jh7110/env.sh; unset MESA_VK_DEVICE_SELECT
   exec /usr/bin/kwin_wayland --no-global-shortcuts --no-kactivities --no-lockscreen --locale1 "$@"
   ```
-  No autologin anymore.
+  Plus `[Autologin] User=opvolger Session=plasma`.
 - Firmware deb rev 2 has an initramfs hook (powervr probes from the initramfs at ~8 s).
 
 ## Performance log (HL2 ToGL build, `d1_canals_01` start, Mesa GALLIUM_HUD fps)
@@ -749,3 +749,14 @@ Newest entry at the bottom. Per entry: date, what was tried, result (✅/❌), w
   `PVR_NO_ROBUST_BUFFER_ACCESS` (perf). Backups on the board: `~/50-jh7110.conf.bak` (old Xorg
   greeter + autologin), `~/50-jh7110-wayland.conf.bak`, `~/jh7110-sddm-kwin.bak`,
   `~/jh7110-mesa.sh.bak`.
+- **2026-11-30 20:40**: HL2 with atomic kwin (patched kwin, Wayland greeter, Mesa ayie-4), KDE
+  fullscreen 1280x720 `d1_canals_01`: **26.61 fps** (median) vs 27.09 on 2026-11-14 → same within
+  noise; atomic KMS doesn't make HL2 faster (KMS without kwin is ~28 fps, HL2 is GPU bound).
+  Careful: after the reboots the desktop was back at 1920x1080 and HL2 then gave **22.23 fps**
+  (kwin scales the 720p game up); set back with `kscreen-doctor output.HDMI-A-1.mode.1280x720@60`.
+  Timedemo: the first full run (482 s wall clock incl. loading) logged no score (no `-condebug`;
+  the timedemo result only goes to `hl2/console.log` with `-condebug`); a second run was stopped
+  early: 1953 of 5449 frames in 142.0 s = 13.76 fps (partial, not comparable to the full 12.2 fps).
+  The user saw occasional stripes on the monitor and later on the capture card, gone in the next
+  run; 162 captured frames show none. Seen before with a bad HDMI cable → most likely the cable.
+  Autologin is back on (`[Autologin] User=opvolger Session=plasma` in the Wayland greeter config).
