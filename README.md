@@ -760,3 +760,17 @@ Newest entry at the bottom. Per entry: date, what was tried, result (✅/❌), w
   The user saw occasional stripes on the monitor and later on the capture card, gone in the next
   run; 162 captured frames show none. Seen before with a bad HDMI cable → most likely the cable.
   Autologin is back on (`[Autologin] User=opvolger Session=plasma` in the Wayland greeter config).
+- **2026-11-30 21:45**: **yquake2 Vulkan renderer 12.7 → 19.5 fps (Mesa ayie-5, patch 0007).**
+  User saw ~7 fps with `ref_vk` vs 35+ with `ref_gl1`. Measured with `~/yq2-bench.sh` on the board
+  (timedemo `demo1`, 1280x720 fullscreen; careful: yquake2 writes `+set` values back to
+  `config.cfg`, restore `~/yq2-config.cfg.bak` between runs): X11 vs Wayland barely matters
+  (`SDL_VIDEODRIVER=wayland` now in `~/Desktop/Quake2.desktop`, backup `~/Quake2.desktop.bak`), a
+  cold shader cache costs a lot in the first run, and `ref_vk` is GPU bound (CPU ~80% idle).
+  Cause: yquake2 enables `sampleShadingEnable` with 1 sample; pvr then keeps the sample check in
+  every fragment shader, which forces ISP feedback (no hidden surface removal). `vk_sampleshading 0`
+  gave the same gain. Patch `mesa/patches-git9a2b374/0007` ignores sample shading for statically
+  single-sampled pipelines (written by Claude: only a title + `Generated-by: LLM`, per Mesa's
+  AGENTS.md; any upstream submission needs the user's own description). Results ayie-5: `ref_vk`
+  19.5 fps (default settings), 20.4 without post-process; `ref_gl1` (Zink) unchanged 40-41 fps;
+  HL2 unchanged (22.26 vs 22.23 fps, both with a 1920x1080 desktop). perf on the U74 needs
+  `-e cpu-clock` (no hardware `cycles` event). Board volume set to 5% (user request).

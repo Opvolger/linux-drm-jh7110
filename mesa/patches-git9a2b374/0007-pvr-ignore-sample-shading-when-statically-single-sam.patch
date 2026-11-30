@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bas=20Magr=C3=A9?= <bas@opvolger.net>
+Date: Mon, 30 Nov 2026 21:33:01 +0100
+Subject: [PATCH] pvr: ignore sample shading when statically single-sampled
+
+Generated-by: LLM
+---
+ src/imagination/vulkan/pvr_arch_pipeline.c | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index 39c66c5b8bd..67544c78165 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -2874,12 +2874,15 @@ pvr_preprocess_shader_data(pco_data *data,
+                       MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) &&
+          !state->ms->alpha_to_coverage_enable;
+ 
+-      data->fs.skip_sample_check =
+-         data->fs.no_alpha_to_coverage &&
++      const bool static_single_sampled =
++         state->ms &&
+          !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) &&
++         state->ms->rasterization_samples == VK_SAMPLE_COUNT_1_BIT;
++
++      data->fs.skip_sample_check =
++         data->fs.no_alpha_to_coverage && static_single_sampled &&
+          !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) &&
+-         state->ms->rasterization_samples == VK_SAMPLE_COUNT_1_BIT &&
+-         (state->ms->sample_mask & 1) && !state->ms->sample_shading_enable;
++         (state->ms->sample_mask & 1);
+ 
+       if (!data->fs.no_cwe && pvr_cb_color_write_enable_possible(state)) {
+          data->fs.meta_present.color_write_enable = true;
+@@ -2888,7 +2891,7 @@ pvr_preprocess_shader_data(pco_data *data,
+           (state->ms && state->ms->alpha_to_one_enable)) {
+          data->fs.meta_present.alpha_to_one = true;
+       }
+-      if (state->ms)
++      if (state->ms && !static_single_sampled)
+          nir->info.fs.uses_sample_shading |= state->ms->sample_shading_enable;
+ 
+       /* TODO: push consts, dynamic state, etc. */
+-- 
+2.56.1
+
