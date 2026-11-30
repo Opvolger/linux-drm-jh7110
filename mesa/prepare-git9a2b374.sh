@@ -16,7 +16,9 @@ cd "$ROOT/mesa"
 BASE=9a2b374656d
 [ -d mesa-git ] || git clone --filter=blob:none --no-checkout https://gitlab.freedesktop.org/mesa/mesa.git mesa-git
 cd mesa-git
-if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+# (a fresh --no-checkout clone has no branch jh7110 yet and an empty index: nothing to lose)
+if git rev-parse -q --verify refs/heads/jh7110 >/dev/null &&
+	[ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
 	echo "mesa/mesa-git has uncommitted changes; commit or discard them first" >&2
 	exit 1
 fi

@@ -292,7 +292,8 @@ How the rendering is wired (important for later sessions):
   unset MESA_LOADER_DRIVER_OVERRIDE
   export KWIN_DRM_DEVICES=/dev/dri/by-path/platform-29400000.display-card
   ```
-  plus `jh7110-kwin.sh` (`KWIN_DRM_NO_AMS=1`, still needed).
+  plus `jh7110-kwin.sh` (`KWIN_DRM_NO_AMS=1`; no longer needed with the patched kwin, see the
+  progress log of 2026-11-30).
 - Firmware deb rev 2 has an initramfs hook (powervr probes from the initramfs at ~8 s).
 
 ## Performance log (HL2 ToGL build, `d1_canals_01` start, Mesa GALLIUM_HUD fps)
@@ -696,3 +697,22 @@ Newest entry at the bottom. Per entry: date, what was tried, result (✅/❌), w
   (`jh7110-mesa.sh` moved away, PowerVR unused): **stable 25+ min** (slow). → points to the GPU path
   under constant use (our Mesa fork or the powervr kernel driver); the zink fix (ayie-4) is not the
   cause. Not isolated further (next: Mesa 26.3.0 rev 10 without the fork). Board back on ayie-4.
+- **2026-11-30 18:40**: ✅ **`KWIN_DRM_NO_AMS` hack gone: kwin uses atomic modesetting.** Root cause
+  of the silent EINVAL (Phase A): kwin 6.3 always sets the cursor plane's `pixel blend mode` to
+  Pre-multiplied without checking that the enum value exists; the verisilicon cursor plane only
+  offers `Coverage` (the cursor HW has no blend setting), kwin then sends an invalid value and
+  `drm_property_change_valid_get()` rejects it before the plane state is added (no drm.debug line).
+  Fixed in kwin by f15d304e (v6.8.0). Backported to Debian's 6.3.6: `kwin/build.sh` (cross-build in
+  docker, `kwin/patches/`; Debian's `debian/rules` passes Qt's qtwaylandscanner as
+  `QTWAYLANDSCANNER_KDE_EXECUTABLE`, which breaks cross builds, so the script builds kwin's own
+  `qtwaylandscanner_kde` natively) → `debs/kwin/*_6.3.6-1+deb13u1+jh71101_*.deb`. Board: baseline
+  with Debian kwin and `jh7110-kwin.sh` moved to `~/jh7110-kwin.sh.disabled` → kwin runs but the
+  screen keeps the boot console; with the patched kwin → Plasma on HDMI, `Atomic Mode Setting on
+  GPU 0: true`, Zink on PowerVR. The kwin postinst sets `cap_sys_nice` again: removed with
+  `sudo /usr/sbin/setcap -r /usr/bin/kwin_wayland`. Also on the board: U-Boot env was changed by
+  another project (vendor `bootcmd`, ended at the prompt) → `env default -a; saveenv`
+  (`bootcmd=bootflow scan`, bootdelay 2); board IP is now 192.168.2.23. A kernel-side alternative
+  (cursor plane also advertising Pre-multiplied) was compiled but dropped: not needed with the kwin
+  fix, and it would claim a blend mode the cursor HW doesn't have.
+  The ganboing-jh7110 cache-fix-v1 branch is unrelated (cache coherence; mostly already in 0023/
+  0025-0028).

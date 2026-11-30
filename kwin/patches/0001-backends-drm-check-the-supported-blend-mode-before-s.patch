@@ -1,0 +1,30 @@
+From: Xaver Hugl <xaver.hugl@gmail.com>
+Subject: backends/drm: check the supported blend mode before setting it
+
+Otherwise all atomic commits fail if pre-multiplied isn't supported.
+
+Backport of kwin f15d304ea80a70d5d5fe3f485b87e6c8dcf56bd4 (first in v6.8.0) to 6.3.6:
+in 6.3 the property is set in two places (primary and cursor plane). On the JH7110
+verisilicon driver the cursor plane only offers "Coverage", so without this every atomic
+commit fails with EINVAL and kwin needs KWIN_DRM_NO_AMS=1.
+
+--- a/src/backends/drm/drm_pipeline.cpp
++++ b/src/backends/drm/drm_pipeline.cpp
+@@ -338,7 +338,7 @@
+     if (primary->alpha.isValid()) {
+         commit->addProperty(primary->alpha, primary->alpha.maxValue());
+     }
+-    if (primary->pixelBlendMode.isValid()) {
++    if (primary->pixelBlendMode.isValid() && primary->pixelBlendMode.hasEnum(DrmPlane::PixelBlendMode::PreMultiplied)) {
+         commit->addEnum(primary->pixelBlendMode, DrmPlane::PixelBlendMode::PreMultiplied);
+     }
+     if (const auto cursor = m_pending.crtc->cursorPlane()) {
+@@ -348,7 +348,7 @@
+         if (cursor->alpha.isValid()) {
+             commit->addProperty(cursor->alpha, cursor->alpha.maxValue());
+         }
+-        if (cursor->pixelBlendMode.isValid()) {
++        if (cursor->pixelBlendMode.isValid() && cursor->pixelBlendMode.hasEnum(DrmPlane::PixelBlendMode::PreMultiplied)) {
+             commit->addEnum(cursor->pixelBlendMode, DrmPlane::PixelBlendMode::PreMultiplied);
+         }
+         prepareAtomicCursor(commit);
