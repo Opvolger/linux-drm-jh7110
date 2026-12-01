@@ -565,8 +565,27 @@ With `mat_queue_mode 2` (now the game setting), same build, warm cache vs `PVR_N
 (per-frame times from `GALLIUM_HUD=frametime` with `GALLIUM_HUD_PERIOD=0` and
 `GALLIUM_HUD_DUMP_DIR`, last 444 samples = the demo.) The user noticed the game running smoother.
 The spikes at frames 16, 31, 33 and 53 were pipeline compiles and are gone; the remaining spikes
-(frames ~110-124 and 337, 150-320 ms) are the same with and without the cache, so something else
-(not found yet; gdb breakpoint counting slows the game too much to find it). Picture checked at 3
+(frames ~110-124 and 337, 150-320 ms) are the same with and without the cache, so something else.
+
+**Spikes at frames ~110-124: particle overdraw of the City Scanner's photo flash** (found
+2026-12-02). Method (light-weight, no breakpoints): ftrace with `trace_clock mono`
+(`sched_switch`/`sched_wakeup`, `drm_sched_job_queue/done`) plus `perf record -k CLOCK_MONOTONIC`,
+then per-frame analysis (frame = submit burst); firmware trace windows cleaned of stale entries
+(the `trace_0` buffer is circular and keeps entries of earlier runs: only use timestamps of the
+last capture window); HDMI capture of the scene. Findings: in those ~2 s every fragment job of
+the last 1280x720 pass takes 90-178 ms instead of ~6-12 ms; the main thread waits for the GPU
+(spinning in tier0 `CThreadSyncObject::Wait` / `sched_yield`), the other threads sleep; the
+scene is the scanner flash (screen nearly white). `+sv_cheats 1 +r_drawparticles 0` removes the
+spikes (frames 110-124 ~150 → ~40 ms, whole demo 29.2 → 25.6 s = 17.3 fps), `r_dynamic 0` and
+`r_drawsprites 0` don't (cheat cvars need `sv_cheats 1` in demo playback). Per-render draw counts
+(debug branch `dbg-draws` in `mesa/mesa-git`, `PVR_PRINT_DRAWS=1`): the flash adds two extra
+renders of 12 and 3 translucent draws plus ~10 punch-through particle draws in the first pass; the
+draw count barely changes, so the cost is per pixel: big overlapping translucent quads close to
+the camera. sRGB blending is correct (sRGB targets live as linear F16 in the tile buffer, the PBE
+converts on write-out), so the brightness is the game's. Also note that the flash lasts longer
+on screen because frames are slow (the demo replays recorded frames). The frame 337 spike (~0.3 s,
+one frame) stays with particles off and shows no long GPU job: probably one-off CPU work in the
+game, not investigated further. Picture checked at 3
 points with a warm cache (the white flash at ~10 s is the game's shock damage effect).
 
 Tried, no gain: Zink `fence_finish` without a TC sync when the fence is already flushed (14.32 →
