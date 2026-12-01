@@ -447,7 +447,7 @@ Tried, **no gain** (kept out, or on branch `night-experiments` in `mesa/mesa-git
 | `+mat_postprocess_enable 0` / `+mat_colorcorrection 0` (only to find the passes) | no change |
 | pco: drop a constant zero LOD bias in texture lowering | 44.79 → 44.70 (the bias isn't constant yet at that point) |
 | NIR: hoist the varying loads (one batched DITRP) to the start of the shader, ahead of the sample check prologue (no DITR pre-fence) | 52.9 → 49.3: the iterated values live longer, more temps, fewer USC tasks in flight (scene pass 2 8.5 → 10.0 ms) |
-| `nir_schedule` (v3d's register pressure scheduler) after out-of-SSA, threshold 8-24 | in-game 52.3 → 53.6, timedemo 20.69 → 20.75, start scene pixel-identical, **but the timedemo showed broken rendering** (background behind the fence black, a tree drawn wrong): it reorders pco intrinsics whose dependencies it doesn't know (would need an `intrinsic_cb`). Not used |
+| `nir_schedule` (v3d's register pressure scheduler) after out-of-SSA, threshold 8-24 | in-game 52.3 → 53.6, timedemo 20.69 → 20.75, start scene pixel-identical, **but the timedemo showed broken rendering** (background behind the fence black, a tree drawn wrong): it reorders pco intrinsics whose dependencies it doesn't know (would need an `intrinsic_cb`). With an `intrinsic_cb` that keeps `load_output`/`store_output`/pco intrinsics in order: timedemo 20.69 (= without), so dropped |
 | `mat_picmip 2` vs 0 | ~3% (not a driver change, back at 0) |
 
 With ayie-18 the three passes take 4.3 + 8.5 + 3.7 ms (scene 1, scene 2, present blit); the
