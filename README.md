@@ -488,7 +488,8 @@ Remaining ideas (not done, each needs real compiler/driver work):
   unexplained (HL2 requests no anisotropy).
 
 Board state changes for the overnight run (all reversible): `~/.config/powerdevilrc` created (no
-dimming/screen off on AC; delete to restore; the dimmed session made every benchmark drop to 4-7 fps),
+dimming/screen off on AC; the dimmed session made every benchmark drop to 4-7 fps; **removed again**
+at the end of the night, so KDE's defaults apply again),
 notification popups closed, `mat_picmip` back to 0, `cap_sys_nice` removed from `kwin_wayland` again
 after reinstalling kwin rev 1.
 
@@ -652,7 +653,6 @@ Everything the project changed on the board, and how to undo it by hand:
 | `~/.config/kwinrc` blur/contrast disabled | `cp ~/.config/kwinrc.bak-jh7110 ~/.config/kwinrc` |
 | desktop resolution 1280x720 (kscreen) | `kscreen-doctor output.HDMI-A-1.mode.1920x1080@60` |
 | `~/games/hl2-source/hl2/videoconfig_linux.cfg` (shared with the DXVK dir via symlink) was rewritten by HL2 runs with `-dxlevel 81/95` (now DXLevel 92, mat_hdr_level 2) | check HL2's video settings in the game menu |
-| `~/.config/powerdevilrc` (no dimming / screen off / suspend on AC, 2026-12-01; did not exist before) | `rm ~/.config/powerdevilrc` |
 | GPU core clock 594 MHz (kernel `7.4.0-rc1-4`, DT patch 0043) | part of the kernel package; previous rev 3 ran it at 396 MHz |
 | `~/td.sh`, `~/gputrace.sh`, `/tmp/primetest` (benchmark/trace helpers, 2026-12-01) | optional: `rm` |
 | `linux-perf-jh7110`, `glmark2-es2-wayland`, `glmark2-wayland`, `gdb`/`strace` used | optional: `sudo apt-get purge linux-perf-jh7110 glmark2-es2-wayland glmark2-wayland` |
@@ -893,3 +893,13 @@ Newest entry at the bottom. Per entry: date, what was tried, result (✅/❌), w
   on the way: firmware trace parsing (pairs `Kick 3D`/`3D finished` per FWCtx: real per-job GPU
   time), per-queue scheduler stats (fence context = queue), `PVR_PRINT_RT`/`PVR_PRINT_RENDERS` style
   debug prints (not committed).
+- **2026-12-01 07:10**: end of the overnight run. Final state on the board: kernel `7.4.0-rc1-4`
+  (GPU 594 MHz), `mesa-jh7110 26.3.0~git9a2b374+ayie-18`, stock-patched kwin rev 1. HL2
+  `d1_canals_01` 1280x720 fullscreen **52.9 fps** (start of the night 22.2), timedemo **20.69 /
+  20.64 fps** (12.2), `d1_canals_02` 44.7 fps (vendor stack 18). yquake2 `ref_gl1` 87.6 fps (40),
+  `ref_vk` 28.4 fps (19.5). Biggest steps: GPU clock (+48%), direct scanout of fullscreen windows
+  (+34% in-game), single descriptor check versioning (+8%), unchecked alternate fragment shader
+  (+18%). Rejected after measuring: see the "no gain" table (glthread, deferred wdf, queue waits,
+  inline uniforms, 2D sampling, hoisted varyings, nir_schedule, ...). Debs kept on the board in
+  `~/debs`: ayie-5 (rollback), ayie-10, ayie-15, ayie-18. Mesa branch `night-experiments` in
+  `mesa/mesa-git` has the no-gain code.
