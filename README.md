@@ -452,6 +452,22 @@ size) and of pvr draws (FS instruction groups, ISP pass type). Fragment shaders:
 math; per-draw descriptor checks are already versioned out by the fork; most remaining overhead is
 moves at if/else joins and select/compare groups (see *Progress log*, 2026-12-01).
 
+Remaining ideas (not done, each needs real compiler/driver work):
+- **Copies are ~21% of the instruction groups** in the fast paths of the hot fragment shaders
+  (vector building for sample coordinates from the DITR results, shared registers moved to temps
+  for source bank limits, the moves that join the two copies of a versioned shader because a vec4
+  sample result can't be coalesced with scalar phis). Register coalescing in `pco_ra.c` /
+  out-of-SSA would remove most of them.
+- Null descriptors could be written as a real "zero" texture state instead of being checked in
+  shaders (draw-time checks + versioning cost a shared register, a branch and the joining moves).
+- The present blit (ToGL, sRGB 1280x720 → sRGB view of the UNORM window buffer 1920x1080) can't use
+  `vkCmdBlitImage` (format must match the image, and sRGB filtering must happen in linear space), so
+  it stays a 5 ms draw; a smaller desktop resolution or a wp_viewporter/plane scaled scanout would
+  avoid it, but that changes settings outside the game.
+- Sampling 2D textures as 2D instead of as 3D with a z slice (needed only for sampled 2D views of 3D
+  images, which Zink doesn't use) made the blit faster but scene pass 2 slower (10.6 → 11.2 ms);
+  unexplained (HL2 requests no anisotropy).
+
 Board state changes for the overnight run (all reversible): `~/.config/powerdevilrc` created (no
 dimming/screen off on AC; delete to restore; the dimmed session made every benchmark drop to 4-7 fps),
 notification popups closed, `mat_picmip` back to 0, `cap_sys_nice` removed from `kwin_wayland` again
