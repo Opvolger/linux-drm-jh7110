@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bas=20Magr=C3=A9?= <bas@opvolger.net>
+Date: Tue, 1 Dec 2026 06:09:24 +0100
+Subject: [PATCH] pvr: build the alternate fragment shader without the copy for
+ failing descriptor checks
+
+Generated-by: LLM
+---
+ src/imagination/pco/pco_data.h                       | 4 ++++
+ src/imagination/pco/pco_nir_lower_null_descriptors.c | 4 +++-
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c         | 6 +++++-
+ src/imagination/vulkan/pvr_arch_pipeline.c           | 6 ++++++
+ 4 files changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index 9e3fc2030bf..c0ff2493d60 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -296,6 +296,10 @@ typedef struct _pco_common_data {
+    unsigned num_desc_checks;
+    /** Shared register the driver sets to whether any desc_checks failed. */
+    unsigned desc_checks_reg;
++   /** Build only the unchecked copy of a versioned shader: the driver uses
++    * this build only for draws whose desc_checks pass.
++    */
++   bool desc_checks_assumed_pass;
+ 
+    unsigned entry_offset; /** Offset of the shader entrypoint. */
+ 
+diff --git a/src/imagination/pco/pco_nir_lower_null_descriptors.c b/src/imagination/pco/pco_nir_lower_null_descriptors.c
+index fce9487e79f..558ef992c97 100644
+--- a/src/imagination/pco/pco_nir_lower_null_descriptors.c
++++ b/src/imagination/pco/pco_nir_lower_null_descriptors.c
+@@ -574,7 +574,9 @@ done_scan:
+    nir_builder b = nir_builder_at(nir_before_impl(impl));
+    nir_def *slow = nir_imm_false(&b);
+    if (draw_time_checks) {
+-      slow = nir_ine_imm(&b, nir_load_desc_checks_pco(&b), 0);
++      slow = common->desc_checks_assumed_pass
++                ? nir_imm_false(&b)
++                : nir_ine_imm(&b, nir_load_desc_checks_pco(&b), 0);
+       num_descs = 0;
+       num_ubos = 0;
+    }
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 10ab76636ca..3611080009b 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -9374,7 +9374,11 @@ pvr_gfx_select_fs_variant(struct pvr_cmd_buffer *cmd_buffer, bool *flipped)
+    const bool alt =
+       gfx_pipeline->has_alt_fs &&
+       !pvr_fs_cwe_reads_fb(&cmd_buffer->vk.dynamic_graphics_state,
+-                           &gfx_pipeline->fs_data.fs);
++                           &gfx_pipeline->fs_data.fs) &&
++      /* The variant has no copy for failing descriptor checks. */
++      !(gfx_pipeline->fs_data_alt.common.desc_checks_assumed_pass &&
++        pvr_desc_checks_fail(&state->gfx_desc_state,
++                             &gfx_pipeline->fs_data_alt.common));
+ 
+    *flipped = alt != state->fs_alt;
+    state->fs_alt = alt;
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index 67544c78165..196d2f6a089 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -3343,6 +3343,12 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
+          alt_fs_data = ralloc(shader_mem_ctx, pco_data);
+          *alt_fs_data = shader_data[stage];
+          alt_fs_data->fs.no_cwe = true;
++         /* The variant also leaves out the copy of the shader for failing
++          * draw time descriptor checks; pvr_gfx_select_fs_variant() only
++          * picks it when they pass.
++          */
++         alt_fs_data->common.desc_checks_assumed_pass =
++            !debug_get_bool_option("PVR_NO_ALT_FS_UNCHECKED", false);
+       }
+ 
+       if (shader_data[stage].common.robust_buffer_access ||
+-- 
+2.56.1
+

@@ -36,7 +36,7 @@
 | GPU (IMG BXE-4-32, `drm/imagination`) | ✅ | FW v1.1 boots, `renderD128`; Vulkan 1.2 (`vulkaninfo`) |
 | Mesa (PowerVR Vulkan + Zink) | ✅ | Mesa 26.3.0 in /opt; KDE (kwin) composites with "zink Vulkan 1.2 (PowerVR BXE-4-32)", see `shots/phase-b-kde-fastfetch-powervr.png` |
 | Half-Life 2 (open stack) | ✅ slow | ToGL build on Zink/PowerVR, Mesa 26.3.0 rev 10: ~3.5 fps (desktop session), ~4.5–5 fps (KMS) |
-| **Half-Life 2 (open stack, tuned 2026-12-01)** | ✅ **~44.8 fps** | `d1_canals_01` 1280x720 fullscreen in KDE (1920x1080 desktop): GPU at 594 MHz (kernel `7.4.0-rc1-4`, patch 0043) + `mesa-jh7110 26.3.0~git9a2b374+ayie-15` (direct scanout, fork pco patches, single descriptor check versioning); timedemo 19.12 fps. See *Performance tuning (2026-12-01)* |
+| **Half-Life 2 (open stack, tuned 2026-12-01)** | ✅ **~52.9 fps** | `d1_canals_01` 1280x720 fullscreen in KDE (1920x1080 desktop): GPU at 594 MHz (kernel `7.4.0-rc1-4`, patch 0043) + `mesa-jh7110 26.3.0~git9a2b374+ayie-18` (direct scanout, fork pco patches, descriptor check versioning + unchecked alternate FS); timedemo 20.69 fps. See *Performance tuning (2026-12-01)* |
 | **Half-Life 2 (open stack + PowerVR perf fork, phase D)** | ✅ ~26–28 fps (superseded) | Mesa main `9a2b374` + ayiejosh perf series + our patches (`mesa-jh7110 26.3.0~git9a2b374+ayie-2`, installed): ~28 fps KMS, ~26 fps KDE fullscreen 1280x720, timedemo 11.75 fps avg (`shots/ayie2-hl2-kwin-fs.png`) |
 | **Half-Life 2 (vendor stack, phase C)** | ✅ **18–53 fps** | togles build on Imagination's closed GLES 3.2 + vendor kernel 6.12.5-vf2: `shots/phase-c-hl2-togles-53fps.png` |
 | **HDMI audio (open stack, phase E)** | ✅ | kernel `7.4.0-rc1-3` (patches 0040-0042): ALSA card `StarFive-HDMI-Sound-Card`, PipeWire default sink; verified with the HDMI capture card (1 kHz/440 Hz, 48/32 kHz, L/R correct) |
@@ -386,7 +386,7 @@ Kept (fastest so far, as asked): **phase D: `keep/mesa-jh7110_26.3.0~git9a2b374+
 fastest open-stack Mesa (see *Phase D result*).** Before that: `keep/` holds kernel `7.4.0-rc1-2`, firmware `-2`, Mesa rev 5 (first
 stable) and **Mesa rev 10 (fastest: patches 0001-0005 + 0007, no-robust in env.sh)**.
 
-## Performance tuning (2026-12-01): HL2 22 → 44.8 fps ✅
+## Performance tuning (2026-12-01): HL2 22 → 52.9 fps ✅
 
 Same game settings throughout: HL2 ToGL build, `-fullscreen -w 1280 -h 720`, `mat_picmip 0`,
 `mat_hdr_level 0`, KDE Plasma session with the desktop at 1920x1080 (the default after a reboot).
@@ -404,6 +404,7 @@ Same game settings throughout: HL2 ToGL build, `-fullscreen -w 1280 -h 720`, `ma
 | Mesa **ayie-10**: fork patch 0384 (`0009`) | all varying iterations of a shader in one DITR | ~31 ² | 16.34 |
 | Mesa **ayie-12**: `0010` + `0011` (ours) | **direct scanout**: window/swapchain buffers allocated on the display controller, so kwin no longer copies every frame | **41.5** | **18.44** (+12.9%) |
 | Mesa **ayie-15**: `0012` (zink) + `0013` (pco) (ours) | versions a single descriptor check at draw time too (the present blit 1280x720 → 1920x1080 lost its inline null-descriptor test: 6.9 → 5.2 ms per frame); zink: a blit with an inactive render condition counts as a whole-resource blit | **44.8** | **19.12** (+3.7%) |
+| Mesa **ayie-18**: `0014` (ours) | the alternate fragment shader (already built without the colour write enable select, chosen per draw) is now also built without the copy for failing descriptor checks (`if (false)` folds away: no branch, no joining moves, fewer temps → more tasks in flight); chosen only when the draw time checks pass, else the full shader runs. `PVR_NO_ALT_FS_UNCHECKED=1` disables it | **52.9** | **20.69** (+8.2%) |
 
 Second map, same settings: `d1_canals_02` (start, tunnel looking out to a lit area) **39.4 fps**
 with ayie-15 (the closed vendor stack did 18 fps there, see *Phase C result*); picture checked.
@@ -445,7 +446,11 @@ Tried, **no gain** (kept out, or on branch `night-experiments` in `mesa/mesa-git
 | `+mat_postprocess_enable 0` / `+mat_colorcorrection 0` (only to find the passes) | no change |
 | `mat_picmip 2` vs 0 | ~3% (not a driver change, back at 0) |
 
-Where the GPU time goes now (firmware trace, `pvr_fw/trace_mask` = 0x2; pairs of `Kick 3D` /
+With ayie-18 the three passes take 4.3 + 8.5 + 3.7 ms (scene 1, scene 2, present blit); the
+start scene is pixel-identical to ayie-15 (screenshot diff 0), timedemo frames checked visually.
+yquake2 `ref_gl1` 77 → 87.6 fps, `ref_vk` and glmark2 unchanged.
+
+Where the GPU time goes (ayie-15; firmware trace, `pvr_fw/trace_mask` = 0x2; pairs of `Kick 3D` /
 `3D finished`, grouped by render target dataset): per frame (ayie-15) scene pass 1 (opaque world,
 16 draws, depth clear) 4.4 ms, scene pass 2 (13 draws, depth loaded: 8 translucent + 4
 punch-through draws with blending in the shader, no hidden surface removal for those) 10.6 ms, the
