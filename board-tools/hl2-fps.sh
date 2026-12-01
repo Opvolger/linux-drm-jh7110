@@ -6,7 +6,7 @@
 # GALLIUM_HUD dumped (median of the last half of the samples; the first half is loading).
 # Extra environment for the game: HL2ENV="VAR=x VAR2=y".
 set -euo pipefail
-BOARD=${BOARD:-opvolger@192.168.2.33}
+BOARD=${BOARD:-opvolger@192.168.2.23}
 LABEL=${1:?label}; SECS=${2:?seconds}; shift 2
 ARGS=${*:--w 1280 -h 720}
 MAP=${MAP:-d1_canals_01}

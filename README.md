@@ -37,7 +37,7 @@
 | Mesa (PowerVR Vulkan + Zink) | ✅ | Mesa 26.3.0 in /opt; KDE (kwin) composites with "zink Vulkan 1.2 (PowerVR BXE-4-32)", see `shots/phase-b-kde-fastfetch-powervr.png` |
 | Half-Life 2 (open stack) | ✅ slow | ToGL build on Zink/PowerVR, Mesa 26.3.0 rev 10: ~3.5 fps (desktop session), ~4.5–5 fps (KMS) |
 | **Half-Life 2 (open stack, tuned 2026-12-01)** | ✅ **~52.9 fps** | `d1_canals_01` 1280x720 fullscreen in KDE (1920x1080 desktop): GPU at 594 MHz (kernel `7.4.0-rc1-4`, patch 0043) + `mesa-jh7110 26.3.0~git9a2b374+ayie-18` (direct scanout, fork pco patches, descriptor check versioning + unchecked alternate FS); timedemo 20.69 fps. See *Performance tuning (2026-12-01)* |
-| **Half-Life 2 (round 2, 2026-12-01 evening)** | ✅ | kernel `7.4.0-rc1-5` (0044: TA/3D overlap) + `ayie-30` (0015 no CPU wait at submit, 0016 RT dataset ring): `new_demo` 13.67 → **14.32 fps**, `bench` timedemo 20.69 → **21.76 fps**. See *Performance tuning, round 2* |
+| **Half-Life 2 (round 2, 2026-12-01 evening)** | ✅ | kernel `7.4.0-rc1-5` (0044: TA/3D overlap) + `ayie-30` (0015 no CPU wait at submit, 0016 RT dataset ring): `new_demo` 13.67 → **14.32 fps**, `bench` timedemo 20.69 → **21.76 fps**; with `mat_queue_mode 2` (now in `config.cfg`) `new_demo` **14.62 fps**. See *Performance tuning, round 2* |
 | **Half-Life 2 (open stack + PowerVR perf fork, phase D)** | ✅ ~26–28 fps (superseded) | Mesa main `9a2b374` + ayiejosh perf series + our patches (`mesa-jh7110 26.3.0~git9a2b374+ayie-2`, installed): ~28 fps KMS, ~26 fps KDE fullscreen 1280x720, timedemo 11.75 fps avg (`shots/ayie2-hl2-kwin-fs.png`) |
 | **Half-Life 2 (vendor stack, phase C)** | ✅ **18–53 fps** | togles build on Imagination's closed GLES 3.2 + vendor kernel 6.12.5-vf2: `shots/phase-c-hl2-togles-53fps.png` |
 | **HDMI audio (open stack, phase E)** | ✅ | kernel `7.4.0-rc1-3` (patches 0040-0042): ALSA card `StarFive-HDMI-Sound-Card`, PipeWire default sink; verified with the HDMI capture card (1 kHz/440 Hz, 48/32 kHz, L/R correct) |
@@ -531,14 +531,15 @@ Where the rest of the frame goes (CPU side, `perf -e cpu-clock` + thread state s
   (`dri_flush`): in the lighter parts of the demo the next frame arrives 1-17 ms after the GPU went
   idle, so those parts are CPU bound. HL2 main thread: ~55% running, ~27% in the swap throttle,
   ~17% waiting for the driver thread/submit.
-- `+mat_queue_mode 2` (multithreaded material system; `config.cfg` has `0`): 14.32 → 14.66 fps.
-  A game setting, not changed (`config.cfg` restored).
+- `mat_queue_mode 2` (multithreaded material system; `config.cfg` had `0`): 14.32 → 14.62-14.66
+  fps. **Set to 2 in `config.cfg` on the board** (user decision, 2026-12-01; old file
+  `~/hl2-config.cfg.mqm0`). Measurements in the table above are with `0`.
 
 Tried, no gain: Zink `fence_finish` without a TC sync when the fence is already flushed (14.32 →
 14.30/14.34; `glClientWaitSync` is called 4 times per frame by ToGL).
 
-Board state for this run: `~/.config/powerdevilrc` (no dimming on AC) recreated for the
-benchmarks.
+Board state for this run: `~/.config/powerdevilrc` (no dimming/screen off/suspend on AC) recreated
+for the benchmarks and **removed again** afterwards (KDE defaults apply).
 
 ## Phase E result: HDMI audio on the open stack (2026-11-12 00:35) ✅
 
