@@ -37,6 +37,7 @@
 | Mesa (PowerVR Vulkan + Zink) | ✅ | Mesa 26.3.0 in /opt; KDE (kwin) composites with "zink Vulkan 1.2 (PowerVR BXE-4-32)", see `shots/phase-b-kde-fastfetch-powervr.png` |
 | Half-Life 2 (open stack) | ✅ slow | ToGL build on Zink/PowerVR, Mesa 26.3.0 rev 10: ~3.5 fps (desktop session), ~4.5–5 fps (KMS) |
 | **Half-Life 2 (open stack, tuned 2026-12-01)** | ✅ **~52.9 fps** | `d1_canals_01` 1280x720 fullscreen in KDE (1920x1080 desktop): GPU at 594 MHz (kernel `7.4.0-rc1-4`, patch 0043) + `mesa-jh7110 26.3.0~git9a2b374+ayie-18` (direct scanout, fork pco patches, descriptor check versioning + unchecked alternate FS); timedemo 20.69 fps. See *Performance tuning (2026-12-01)* |
+| **Half-Life 2 (round 2, 2026-12-01 evening)** | ✅ | kernel `7.4.0-rc1-5` (0044: TA/3D overlap) + `ayie-30` (0015 no CPU wait at submit, 0016 RT dataset ring): `new_demo` 13.67 → **14.32 fps**, `bench` timedemo 20.69 → **21.76 fps**. See *Performance tuning, round 2* |
 | **Half-Life 2 (open stack + PowerVR perf fork, phase D)** | ✅ ~26–28 fps (superseded) | Mesa main `9a2b374` + ayiejosh perf series + our patches (`mesa-jh7110 26.3.0~git9a2b374+ayie-2`, installed): ~28 fps KMS, ~26 fps KDE fullscreen 1280x720, timedemo 11.75 fps avg (`shots/ayie2-hl2-kwin-fs.png`) |
 | **Half-Life 2 (vendor stack, phase C)** | ✅ **18–53 fps** | togles build on Imagination's closed GLES 3.2 + vendor kernel 6.12.5-vf2: `shots/phase-c-hl2-togles-53fps.png` |
 | **HDMI audio (open stack, phase E)** | ✅ | kernel `7.4.0-rc1-3` (patches 0040-0042): ALSA card `StarFive-HDMI-Sound-Card`, PipeWire default sink; verified with the HDMI capture card (1 kHz/440 Hz, 48/32 kHz, L/R correct) |
@@ -493,6 +494,52 @@ at the end of the night, so KDE's defaults apply again),
 notification popups closed, `mat_picmip` back to 0, `cap_sys_nice` removed from `kwin_wayland` again
 after reinstalling kwin rev 1.
 
+## Performance tuning, round 2 (2026-12-01 evening): `new_demo` 13.67 → 14.32 fps ✅
+
+New benchmark from the user: `hl2/new_demo.dem` (444 frames, `d1_canals_01`, ~31 s, much heavier
+than `bench`: 73 ms/frame vs 48). Run with `DEMO=new_demo board-tools/hl2-td.sh ""` (copied to
+`~/hl2-td.sh` on the board; `~/td.sh` is the same script), reproducible to ±0.02 fps. Same game
+settings as above. Kernel `7.4.0-rc1-5`, Mesa `ayie-30`.
+
+| Change | What it does | `new_demo` | `bench` timedemo |
+| --- | --- | --- | --- |
+| Start: kernel rev 4, Mesa ayie-18 | | 13.67 | 20.69 |
+| Kernel **0044** (`drm/imagination`) | the geometry job of a combined geom+frag submit depended on the scheduled fence of the previous fragment job (only meant to order the fragment CCCB); native deps are resolved to the parent job fence, so the firmware made every TA wait until the previous 3D had *finished*: TA and 3D never overlapped. The fence is now returned from `prepare_job()` (scheduler-side wait only); the HWRT reservation object still orders geometry after the fragment jobs on the same HWRT data | 13.97 | |
+| Mesa **0015** (pvr queue) | waits/barriers of a submit that no job consumed (Zink ends every frame with a `FRAG → ALL` dma-buf export barrier) are carried to the next submit and waited for on the GPU instead of with a CPU wait in `vkQueueSubmit` (that wait was 58-64 ms per frame). Same code as the "no gain" experiment of the night, it does help in this demo | 14.11 | |
+| Mesa **0016** (pvr) | two RT datasets per render size (≥ 256x256) used in turn, so with 2 RT datas each there are 4 in rotation: the TA of pass N+2 no longer waits for the 3D of pass N on the same HWRT data. `PVR_NO_RT_RING=1` disables it | **14.32** | **21.76** |
+
+Picture checked at 3 points of `new_demo` (HDMI capture), incl. the fence scene that broke with
+`nir_schedule`.
+
+What the frame looks like now (firmware trace, `board-tools/hl2-td-fwtrace.sh` +
+`board-tools/fwtrace-parse.py`; firmware ticks are ~0.667 µs): 7 render passes per frame (water
+reflection/refraction + scene + present blit), 3D ~50 ms, TA ~11 ms (one ~10 ms TA for the main
+geometry pass). TA and 3D now overlap, but a TA running next to a 3D takes twice as long: vertex and
+fragment shading share the USC, so overlap gains little. The GPU is idle 12-20 ms at the end of most
+frames.
+
+Where the rest of the frame goes (CPU side, `perf -e cpu-clock` + thread state sampling + gdb):
+- **Pipeline compiles during the demo: 49 pipelines, 4.4 s of the 31 s** (spirv+link 0.8 s,
+  NIR lowering 2.4 s, pco backend 1.5 s over all 67 pipelines of a run), on the Gallium driver
+  thread, which the main thread waits for at every swap. pvr ignores `VkPipelineCache`, so every run
+  compiles everything again. **Biggest remaining item**: caching compiled pipelines in pvr (via
+  `vk_pipeline_cache` objects; Zink already stores the cache to disk) would save up to ~4 s per run
+  (and the stutter on every later visit of a level). Not done: the cache key needs the full pipeline
+  state that the lowering reads (`pCreateInfo`, layout, `vk_graphics_pipeline_state`, MRT setup),
+  and the lowered fragment NIR is used after compiling (coefficient program, alternate FS).
+- One submit per frame (Zink flushes at swap) and a throttle of one frame in flight
+  (`dri_flush`): in the lighter parts of the demo the next frame arrives 1-17 ms after the GPU went
+  idle, so those parts are CPU bound. HL2 main thread: ~55% running, ~27% in the swap throttle,
+  ~17% waiting for the driver thread/submit.
+- `+mat_queue_mode 2` (multithreaded material system; `config.cfg` has `0`): 14.32 → 14.66 fps.
+  A game setting, not changed (`config.cfg` restored).
+
+Tried, no gain: Zink `fence_finish` without a TC sync when the fence is already flushed (14.32 →
+14.30/14.34; `glClientWaitSync` is called 4 times per frame by ToGL).
+
+Board state for this run: `~/.config/powerdevilrc` (no dimming on AC) recreated for the
+benchmarks.
+
 ## Phase E result: HDMI audio on the open stack (2026-11-12 00:35) ✅
 
 The mainline Innosilicon HDMI bridge only did video; its audio registers were defined but unused,
@@ -903,3 +950,13 @@ Newest entry at the bottom. Per entry: date, what was tried, result (✅/❌), w
   inline uniforms, 2D sampling, hoisted varyings, nir_schedule, ...). Debs kept on the board in
   `~/debs`: ayie-5 (rollback), ayie-10, ayie-15, ayie-18. Mesa branch `night-experiments` in
   `mesa/mesa-git` has the no-gain code.
+- **2026-12-01 22:45**: round 2 with the user's `new_demo` (see *Performance tuning, round 2*):
+  13.67 → 14.32 fps (`bench` 20.69 → 21.76). Kernel 0044 (TA no longer waits in the firmware for
+  the previous 3D), Mesa 0015 (no CPU wait in `vkQueueSubmit`), 0016 (RT dataset ring). Found on
+  the way: pvr compiles 49 pipelines (4.4 s) inside the 31 s demo on every run because it ignores
+  `VkPipelineCache` (next big item). Board: kernel `7.4.0-rc1-5` and `ayie-30` installed (kept in
+  `~/debs`), initramfs regenerated by the kernel package (the powervr module is in the initramfs:
+  copying only the `.ko` has no effect), `~/powervr.ko.xz.orig` and
+  `~/initrd.img-7.4.0-rc1-jh7110.orig` are leftovers of a manual module test. Mesa experiment and
+  debug-print branches in `mesa/mesa-git`: `exp-barriers`, `exp-barriers-wip2` (PVRBAR/PVRQ/PVRPIPE
+  prints, Zink fence fast path).

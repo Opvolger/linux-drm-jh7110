@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bas=20Magr=C3=A9?= <bas@opvolger.net>
+Date: Tue, 1 Dec 2026 22:15:52 +0100
+Subject: [PATCH 44/44] drm/imagination: don't make geometry jobs wait for the
+ previous fragment job
+
+pvr_jobs_link_geom_frag() makes a geometry job that is combined with a
+fragment job depend on the scheduled fence of the fragment job queued
+before it, so that the combined fragment job is written to the fragment
+CCCB after it. Native dependencies are added as scheduled fences on
+purpose: pvr_queue_submit_job_to_cccb() resolves them to the parent job
+fence and emits a firmware fence wait on it. The ordering dependency is
+resolved the same way, so every geometry job waits in the firmware until
+the previous fragment job has finished, and TA and 3D never overlap, even
+when consecutive renders use different HWRT data.
+
+Keep the fence in the job and return it from prepare_job() instead. The
+scheduler then only waits until the previous fragment job has been
+submitted, which is all the CCCB ordering needs. A geometry job still
+waits for the fragment jobs on its own HWRT data through the HWRT
+reservation object.
+
+HL2 (ToGL/Zink, BXE-4-32) new_demo timedemo: 13.67 -> 13.97 fps.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/imagination/pvr_job.c   | 14 +++-----------
+ drivers/gpu/drm/imagination/pvr_job.h   |  8 ++++++++
+ drivers/gpu/drm/imagination/pvr_queue.c |  5 +++++
+ 3 files changed, 16 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_job.c b/drivers/gpu/drm/imagination/pvr_job.c
+index a7f53a2be..4c944c82a 100644
+--- a/drivers/gpu/drm/imagination/pvr_job.c
++++ b/drivers/gpu/drm/imagination/pvr_job.c
+@@ -44,6 +44,7 @@ static void pvr_job_release(struct kref *kref)
+ 
+ 	pvr_hwrt_data_put(job->hwrt);
+ 	pvr_context_put(job->ctx);
++	dma_fence_put(job->frag_order_fence);
+ 
+ 	WARN_ON(job->paired_job);
+ 
+@@ -658,7 +659,6 @@ pvr_jobs_link_geom_frag(struct pvr_job_data *job_data, u32 *job_count)
+ 		struct pvr_job *geom_job = job_data[i].job;
+ 		struct pvr_job *frag_job = job_data[i + 1].job;
+ 		struct pvr_queue *frag_queue;
+-		struct dma_fence *f;
+ 
+ 		if (!can_combine_jobs(job_data[i].job, job_data[i + 1].job))
+ 			continue;
+@@ -669,16 +669,8 @@ pvr_jobs_link_geom_frag(struct pvr_job_data *job_data, u32 *job_count)
+ 		 */
+ 		frag_queue = pvr_context_get_queue_for_job(frag_job->ctx,
+ 							   frag_job->type);
+-		f = get_last_queued_job_scheduled_fence(frag_queue, job_data,
+-							i);
+-		if (f) {
+-			int err = drm_sched_job_add_dependency(&geom_job->base,
+-							       f);
+-			if (err) {
+-				*job_count = i;
+-				return err;
+-			}
+-		}
++		geom_job->frag_order_fence =
++			get_last_queued_job_scheduled_fence(frag_queue, job_data, i);
+ 
+ 		/* The KCCB slot will be reserved by the geometry job, so we can
+ 		 * drop the KCCB fence on the fragment job.
+diff --git a/drivers/gpu/drm/imagination/pvr_job.h b/drivers/gpu/drm/imagination/pvr_job.h
+index 0ca003c5c..2ac0ef97b 100644
+--- a/drivers/gpu/drm/imagination/pvr_job.h
++++ b/drivers/gpu/drm/imagination/pvr_job.h
+@@ -83,6 +83,14 @@ struct pvr_job {
+ 	/** @hwrt: HWRT object. Will be NULL for compute and transfer jobs. */
+ 	struct pvr_hwrt_data *hwrt;
+ 
++	/**
++	 * @frag_order_fence: For a geometry job paired with a fragment job, the
++	 * scheduled fence of the fragment job queued before the paired one. It
++	 * only orders the submission of the paired fragment job behind it, so it
++	 * is waited on by the scheduler and not turned into a FW fence wait.
++	 */
++	struct dma_fence *frag_order_fence;
++
+ 	/**
+ 	 * @has_pm_ref: True if the job has a power ref, thus forcing the GPU to stay on until
+ 	 * the job is done.
+diff --git a/drivers/gpu/drm/imagination/pvr_queue.c b/drivers/gpu/drm/imagination/pvr_queue.c
+index 5385b2816..357851955 100644
+--- a/drivers/gpu/drm/imagination/pvr_queue.c
++++ b/drivers/gpu/drm/imagination/pvr_queue.c
+@@ -605,6 +605,11 @@ pvr_queue_prepare_job(struct drm_sched_job *sched_job,
+ 	 *		internal_dep = pvr_queue_get_job_xxxx_fence(queue, job);
+ 	 */
+ 
++	if (!internal_dep && job->type == DRM_PVR_JOB_TYPE_GEOMETRY &&
++	    job->paired_job && job->frag_order_fence &&
++	    !dma_fence_is_signaled(job->frag_order_fence))
++		internal_dep = dma_fence_get(job->frag_order_fence);
++
+ 	/* The paired job fence should come last, when everything else is ready. */
+ 	if (!internal_dep)
+ 		internal_dep = pvr_queue_get_paired_frag_job_dep(job);
