@@ -36,7 +36,8 @@
 | GPU (IMG BXE-4-32, `drm/imagination`) | ✅ | FW v1.1 boots, `renderD128`; Vulkan 1.2 (`vulkaninfo`) |
 | Mesa (PowerVR Vulkan + Zink) | ✅ | Mesa 26.3.0 in /opt; KDE (kwin) composites with "zink Vulkan 1.2 (PowerVR BXE-4-32)", see `shots/phase-b-kde-fastfetch-powervr.png` |
 | Half-Life 2 (open stack) | ✅ slow | ToGL build on Zink/PowerVR, Mesa 26.3.0 rev 10: ~3.5 fps (desktop session), ~4.5–5 fps (KMS) |
-| **Half-Life 2 (open stack + PowerVR perf fork, phase D)** | ✅ **~26–28 fps** | Mesa main `9a2b374` + ayiejosh perf series + our patches (`mesa-jh7110 26.3.0~git9a2b374+ayie-2`, installed): ~28 fps KMS, ~26 fps KDE fullscreen 1280x720, timedemo 11.75 fps avg (`shots/ayie2-hl2-kwin-fs.png`) |
+| **Half-Life 2 (open stack, tuned 2026-12-01)** | ✅ **~41.5 fps** | `d1_canals_01` 1280x720 fullscreen in KDE (1920x1080 desktop): GPU at 594 MHz (kernel `7.4.0-rc1-4`, patch 0043) + `mesa-jh7110 26.3.0~git9a2b374+ayie-12` (direct scanout, fork pco patches); timedemo 18.44 fps. See *Performance tuning (2026-12-01)* |
+| **Half-Life 2 (open stack + PowerVR perf fork, phase D)** | ✅ ~26–28 fps (superseded) | Mesa main `9a2b374` + ayiejosh perf series + our patches (`mesa-jh7110 26.3.0~git9a2b374+ayie-2`, installed): ~28 fps KMS, ~26 fps KDE fullscreen 1280x720, timedemo 11.75 fps avg (`shots/ayie2-hl2-kwin-fs.png`) |
 | **Half-Life 2 (vendor stack, phase C)** | ✅ **18–53 fps** | togles build on Imagination's closed GLES 3.2 + vendor kernel 6.12.5-vf2: `shots/phase-c-hl2-togles-53fps.png` |
 | **HDMI audio (open stack, phase E)** | ✅ | kernel `7.4.0-rc1-3` (patches 0040-0042): ALSA card `StarFive-HDMI-Sound-Card`, PipeWire default sink; verified with the HDMI capture card (1 kHz/440 Hz, 48/32 kHz, L/R correct) |
 | Rollback how-to tested | ⏳ | |
@@ -385,6 +386,71 @@ Kept (fastest so far, as asked): **phase D: `keep/mesa-jh7110_26.3.0~git9a2b374+
 fastest open-stack Mesa (see *Phase D result*).** Before that: `keep/` holds kernel `7.4.0-rc1-2`, firmware `-2`, Mesa rev 5 (first
 stable) and **Mesa rev 10 (fastest: patches 0001-0005 + 0007, no-robust in env.sh)**.
 
+## Performance tuning (2026-12-01): HL2 22 → 41.5 fps ✅
+
+Same game settings throughout: HL2 ToGL build, `-fullscreen -w 1280 -h 720`, `mat_picmip 0`,
+`mat_hdr_level 0`, KDE Plasma session with the desktop at 1920x1080 (the default after a reboot).
+"In-game" = median fps of the 2nd half of a 120 s run at the start of `d1_canals_01`
+(`board-tools/hl2-fps.sh`, GALLIUM_HUD); before direct scanout this measurement scattered by ~10%
+(29.8–33 fps for the same build), after it within 0.2 fps. "Timedemo" = `+timedemoquit bench`, full
+5449 frames, `-condebug` (`hl2/console.log`), reproducible to ~0.3%.
+
+| Change | What it does | In-game fps | Timedemo fps |
+| --- | --- | --- | --- |
+| Start: Mesa ayie-4, GPU 396 MHz | | 22.2 | 12.2 |
+| Mesa **ayie-5**: `patches-git9a2b374/0007` (pvr ignores sample shading when single-sampled) | fixes yquake2 `ref_vk` (12.7 → 19.5 fps); HL2 doesn't use it | 22.3 | – |
+| Kernel **0043** (`linux-7.4-patches/`): GPU core clock 396 → 594 MHz | the rate StarFive's BSP uses for the 1.5 GHz parts; 3 full timedemos stable | 33.0 ¹ | 16.4 ¹ / **15.95** |
+| Mesa **ayie-8**: fork patch 0385 (`patches-git9a2b374/0008`) | DITR/DITRP with `sched_ctrl = wdf` instead of a 4-group fence + wdf after every varying iteration (vendor encoding) | – | 16.27 (+2.0%) |
+| Mesa **ayie-10**: fork patch 0384 (`0009`) | all varying iterations of a shader in one DITR | ~31 ² | 16.34 |
+| Mesa **ayie-12**: `0010` + `0011` (ours) | **direct scanout**: window/swapchain buffers allocated on the display controller, so kwin no longer copies every frame | **41.5** | **18.44** (+12.9%) |
+
+¹ measured with `mat_picmip 2` left in `config.cfg` by an earlier test; with the original `mat_picmip 0`
+the same build gives 15.95 (timedemo). ² noisy, see above.
+
+**Direct scanout (0010/0011)**, the big one: the DC8200 display controller has no IOMMU and a 32-bit
+DMA mask, so it can only scan out contiguous memory below 4 GiB. The PowerVR driver allocates
+non-contiguous shmem, so kwin's attempt to scan out the fullscreen game failed on every frame
+(`drmPrimeFDToHandle() failed`, `swiotlb buffer is full`, ~10 ms per try in
+`DRM_IOCTL_PRIME_FD_TO_HANDLE`) and kwin composited instead: the firmware trace showed a 6.6 ms kwin
+3D job per frame (~16% of the GPU) plus the copy bandwidth. pvr already knew how to allocate
+"display" BOs (dumb buffer on the display device, imported into the GPU), but only with
+`VK_KHR_display`. 0010 opens the display device in any case (without keeping DRM master) for WSI
+memory; 0011 also puts shared (dma-buf export), LINEAR, dedicated colour images of at least 1280x720
+there, which is what EGL/Zink allocates for window back buffers (falls back to normal memory when CMA
+runs out; `PVR_NO_SCANOUT_ALLOC=1` disables it). With that kwin's import works, the game is scanned
+out directly and kwin doesn't draw at all while it runs. No kwin change was needed (a kwin patch that
+sends a scanout dma-buf feedback tranche on import failure works too, but Mesa's EGL sees the PowerVR
+render node as its device, not kmsro, so it can't act on it). CMA use: ~26 MB for the Plasma desktop
+surfaces, +32 MB while HL2 runs (512 MB CMA). Other fullscreen apps gain too: glmark2-es2-wayland
+`--fullscreen` (1920x1080) build/texture 26 → 39-40 fps; yquake2 (timedemo `demo1`, 1280x720)
+`ref_vk` 19.5 → 28.6 fps, `ref_gl1` 40 → 70.7 fps (77 fps without 0011: above the 60 Hz refresh,
+page-flip pacing limits it, kwin's copy path drops the extra frames instead; not visible on screen).
+
+Tried, **no gain** (kept out, or on branch `night-experiments` in `mesa/mesa-git`):
+
+| Experiment | Result |
+| --- | --- |
+| `mesa_glthread=true` | timedemo 15.95 → 15.98 (GPU bound); the in-game +10% was noise |
+| pvr: no CPU wait in `vkQueueSubmit` for barrier/semaphore syncs of the previous submit (carried to the next job) | 16.38 → 16.40 |
+| pco: place the data-fence `wdf` after `smp`/`ditr` at the first use instead of right after the op (post-RA pass) | 16.40 → 16.48, same build with it off 16.40/16.44: noise, the USC hides sample latency by switching tasks |
+| `ZINK_INLINE_UNIFORMS=1` | in-game 30.0 → 27.8 (more shader variants) |
+| fork patch 0386 (fold selects into the producing ALU group) | 16.27 → 16.21 |
+| `PVR_DEBUG=nofbc` (TFBC off) | 41.52 vs 41.57: not bandwidth bound |
+| `mat_picmip 2` vs 0 | ~3% (not a driver change, back at 0) |
+
+Where the GPU time goes now (firmware trace, `pvr_fw/trace_mask` = 0x2, ~39 fps part): per frame
+three 3D (fragment) jobs of ~4.4 + 7.0 + 10.6 ms = 22 ms, the 720p → 1080p upscale blit (TQ) 1.1 ms,
+TA 1.6 ms in parallel; the 3D pipe is ~90% busy. The scene is rendered in two passes with a full
+depth + colour store/load in between (most likely Source's framebuffer copy for refraction
+materials) and a third colour-only pass. Fragment shaders: of all instruction groups ~25% is float
+math; per-draw descriptor checks are already versioned out by the fork; most remaining overhead is
+moves at if/else joins and select/compare groups (see *Progress log*, 2026-12-01).
+
+Board state changes for the overnight run (all reversible): `~/.config/powerdevilrc` created (no
+dimming/screen off on AC; delete to restore; the dimmed session made every benchmark drop to 4-7 fps),
+notification popups closed, `mat_picmip` back to 0, `cap_sys_nice` removed from `kwin_wayland` again
+after reinstalling kwin rev 1.
+
 ## Phase E result: HDMI audio on the open stack (2026-11-12 00:35) ✅
 
 The mainline Innosilicon HDMI bridge only did video; its audio registers were defined but unused,
@@ -545,6 +611,9 @@ Everything the project changed on the board, and how to undo it by hand:
 | `~/.config/kwinrc` blur/contrast disabled | `cp ~/.config/kwinrc.bak-jh7110 ~/.config/kwinrc` |
 | desktop resolution 1280x720 (kscreen) | `kscreen-doctor output.HDMI-A-1.mode.1920x1080@60` |
 | `~/games/hl2-source/hl2/videoconfig_linux.cfg` (shared with the DXVK dir via symlink) was rewritten by HL2 runs with `-dxlevel 81/95` (now DXLevel 92, mat_hdr_level 2) | check HL2's video settings in the game menu |
+| `~/.config/powerdevilrc` (no dimming / screen off / suspend on AC, 2026-12-01; did not exist before) | `rm ~/.config/powerdevilrc` |
+| GPU core clock 594 MHz (kernel `7.4.0-rc1-4`, DT patch 0043) | part of the kernel package; previous rev 3 ran it at 396 MHz |
+| `~/td.sh`, `~/gputrace.sh`, `/tmp/primetest` (benchmark/trace helpers, 2026-12-01) | optional: `rm` |
 | `linux-perf-jh7110`, `glmark2-es2-wayland`, `glmark2-wayland`, `gdb`/`strace` used | optional: `sudo apt-get purge linux-perf-jh7110 glmark2-es2-wayland glmark2-wayland` |
 | `~/games/hl2-source-togl/` (ToGL build, data symlinked to `~/games/hl2-source`), `~/hl2-*.log`, `~/hl2-gdb.cmd` | optional: `rm -r` |
 
@@ -774,3 +843,12 @@ Newest entry at the bottom. Per entry: date, what was tried, result (✅/❌), w
   19.5 fps (default settings), 20.4 without post-process; `ref_gl1` (Zink) unchanged 40-41 fps;
   HL2 unchanged (22.26 vs 22.23 fps, both with a 1920x1080 desktop). perf on the U74 needs
   `-e cpu-clock` (no hardware `cycles` event). Board volume set to 5% (user request).
+- **2026-12-01 04:40** (overnight, unattended): **HL2 41.5 fps in-game, timedemo 18.44 fps** (start of
+  the night 22.2 / 12.2). See *Performance tuning (2026-12-01)* for the table. Notes: the previous
+  session hung during the 594 MHz stress test; the board had reset silently (no panic on serial),
+  which matches the occasional resets of the power supply; three back-to-back timedemos at 594 MHz then
+  ran fine and 0043 was committed. Three more silent resets happened during the night (02:40 idle
+  after a timedemo, 03:06 at HL2 start, ~03:09 during vkcube), none with a kernel message. Tools made
+  on the way: firmware trace parsing (pairs `Kick 3D`/`3D finished` per FWCtx: real per-job GPU
+  time), per-queue scheduler stats (fence context = queue), `PVR_PRINT_RT`/`PVR_PRINT_RENDERS` style
+  debug prints (not committed).
