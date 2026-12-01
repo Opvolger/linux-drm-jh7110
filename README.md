@@ -445,6 +445,8 @@ Tried, **no gain** (kept out, or on branch `night-experiments` in `mesa/mesa-git
 | `PVR_DEBUG=notexchecks` | 34.2 (worse: it also turns off the draw-time checks, so every shader gets inline checks) |
 | `sampler2DViewOf3D` off, 2D samples stay 2D instead of 3D with a z slice (branch `night-experiments`) | 44.79 → 44.34: blit 5.2 → 4.8 ms but scene pass 2 10.6 → 11.2 ms |
 | `+mat_postprocess_enable 0` / `+mat_colorcorrection 0` (only to find the passes) | no change |
+| pco: drop a constant zero LOD bias in texture lowering | 44.79 → 44.70 (the bias isn't constant yet at that point) |
+| NIR: hoist the varying loads (one batched DITRP) to the start of the shader, ahead of the sample check prologue (no DITR pre-fence) | 52.9 → 49.3: the iterated values live longer, more temps, fewer USC tasks in flight (scene pass 2 8.5 → 10.0 ms) |
 | `mat_picmip 2` vs 0 | ~3% (not a driver change, back at 0) |
 
 With ayie-18 the three passes take 4.3 + 8.5 + 3.7 ms (scene 1, scene 2, present blit); the
@@ -461,7 +463,14 @@ size) and of pvr draws (FS instruction groups, ISP pass type). Fragment shaders:
 math; per-draw descriptor checks are already versioned out by the fork; most remaining overhead is
 moves at if/else joins and select/compare groups (see *Progress log*, 2026-12-01).
 
+Lesson of ayie-18 vs the hoisting experiment: on this GPU the number of temps per fragment (and so
+the number of tasks the USC keeps in flight to hide texture latency) matters more than a few
+instructions; every draw of the HL2 scene now runs the alternate (unchecked, no colour write enable)
+variant (counted per draw: 3000 of 3000).
+
 Remaining ideas (not done, each needs real compiler/driver work):
+- Register pressure: schedule for fewer live temps (the alternate builds of the hot shaders use
+  15-21 temps).
 - **Copies are ~21% of the instruction groups** in the fast paths of the hot fragment shaders
   (vector building for sample coordinates from the DITR results, shared registers moved to temps
   for source bank limits, the moves that join the two copies of a versioned shader because a vec4
