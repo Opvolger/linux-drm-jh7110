@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bas=20Magr=C3=A9?= <bas@opvolger.net>
+Date: Tue, 1 Dec 2026 05:05:03 +0100
+Subject: [PATCH] pco: version a single descriptor check when the driver makes
+ it at draw time
+
+Generated-by: LLM
+---
+ .../pco/pco_nir_lower_null_descriptors.c      | 28 +++++++++++++------
+ 1 file changed, 19 insertions(+), 9 deletions(-)
+
+diff --git a/src/imagination/pco/pco_nir_lower_null_descriptors.c b/src/imagination/pco/pco_nir_lower_null_descriptors.c
+index c02ba0fdb74..fce9487e79f 100644
+--- a/src/imagination/pco/pco_nir_lower_null_descriptors.c
++++ b/src/imagination/pco/pco_nir_lower_null_descriptors.c
+@@ -384,14 +384,13 @@ static bool record_desc_checks(pco_common_data *common,
+    if (num_descs + num_ubos > PCO_MAX_DESC_CHECKS)
+       return false;
+ 
+-   /* With a single null descriptor test in the shader, the checked copy folds
+-    * down to returning zeros (the access's null test is known inside it), so
+-    * the test stays in the shader. With two or more, or a test the shader
+-    * can't see through, both full copies stay, and a draw time test does not
+-    * add temps to the checked one.
++   /* A draw time test also pays off for a single descriptor: inline, the
++    * null test plus the branch around the access and the moves joining its
++    * two sides cost ~10 instruction groups per invocation (a fullscreen blit
++    * with one texture went from 23 to ~12 groups), while the versioned copy
++    * only tests one shared register.
+     */
+-   if (num_descs && (!common->texture_desc_checks ||
+-                     (num_descs == 1 && !num_ubos)))
++   if (num_descs && !common->texture_desc_checks)
+       return false;
+ 
+    for (unsigned i = 0; i < num_descs; i++) {
+@@ -553,7 +552,18 @@ bool pco_nir_version_descriptor_checks(
+    }
+ 
+ done_scan:
+-   if (!ok || num_checks < 2 || num_instrs > VERSION_MAX_INSTRS) {
++   if (!ok || !num_checks || num_instrs > VERSION_MAX_INSTRS) {
++      util_dynarray_fini(&covered);
++      return false;
++   }
++
++   /* A single check is only worth a second copy of the shader when the driver
++    * makes it at draw time: tested in the shader it costs as much as the
++    * check it replaces.
++    */
++   const bool draw_time_checks =
++      record_desc_checks(common, descs, num_descs, ubos, num_ubos);
++   if (num_checks < 2 && !draw_time_checks) {
+       util_dynarray_fini(&covered);
+       return false;
+    }
+@@ -563,7 +573,7 @@ done_scan:
+ 
+    nir_builder b = nir_builder_at(nir_before_impl(impl));
+    nir_def *slow = nir_imm_false(&b);
+-   if (record_desc_checks(common, descs, num_descs, ubos, num_ubos)) {
++   if (draw_time_checks) {
+       slow = nir_ine_imm(&b, nir_load_desc_checks_pco(&b), 0);
+       num_descs = 0;
+       num_ubos = 0;
+-- 
+2.56.1
+
