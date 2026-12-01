@@ -5,6 +5,70 @@
 > **Plan**. Update this file *while working* (after each step that succeeds or fails), not only
 > at the end, so a session that hangs or dies loses no progress.
 
+## Where to continue (state 2026-12-02 01:00)
+
+Picking up the HL2 performance work later? Start here.
+
+**What is installed on the board** (192.168.2.23): kernel `7.4.0-rc1-5` (patches up to 0044),
+`mesa-jh7110 26.3.0~git9a2b374+ayie-32` (patches up to 0017), patched kwin rev 1, HL2
+`config.cfg` with `mat_queue_mode 2` (old: `~/hl2-config.cfg.mqm0`), no `powerdevilrc`. Older Mesa
+debs for rollback in `~/debs` (ayie-5/10/15/18/30/32; ayie-33/34 are debug builds, don't use).
+
+**Numbers to beat** (`DEMO=new_demo ~/hl2-td.sh ""`, warm pipeline cache = 2nd/3rd run after
+installing a new Mesa): `new_demo` **15.24 fps**, p99 frame time 196 ms; `bench` 21.76 fps (with
+`mat_queue_mode 0`, before 0017); in-game `d1_canals_01` start 52.9 fps (ayie-18).
+
+**How to measure** (all in `board-tools/`, copy to `~` on the board):
+- `hl2-td.sh` (timedemo, `DEMO=new_demo`, extra env as 1st argument, HL2 args after it).
+- per-frame times: env `GALLIUM_HUD=frametime GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/ft
+  GALLIUM_HUD_PERIOD=0`, last 444 lines of the dump = the demo; look at p95/p99/max, not only the
+  average (the user notices the dips).
+- GPU per pass: `hl2-td-fwtrace.sh <secs after demo start> <secs>` + `fwtrace-parse.py`; **only
+  trust entries from the last capture window** (the firmware buffer keeps old runs; filter on
+  timestamps > max - window), ticks are ~0.667 µs.
+- whole-system, no slowdown: ftrace (`trace_clock mono`, `sched_switch`, `drm_sched_job_*`) + `perf
+  record -k CLOCK_MONOTONIC -e cpu-clock`; see *Performance tuning, round 2* for the method.
+  **Don't use gdb breakpoints on hot functions** (stalls the game; one run ended in a board hang).
+- Demo time ≈ 3.7 s after the console line `Redownloading all lightmaps`.
+- Silent board resets/hangs without kernel messages = power supply (user's only PSU); power cycle:
+  `power.sh off`, wait 60 s, `power.sh on`.
+
+**Open items, most promising first:**
+1. **Particle overdraw (scanner flash, frames ~110-124 of `new_demo`)**: the last 1280x720 pass
+   goes from ~10 ms to 90-180 ms per frame; `r_drawparticles 0` (with `sv_cheats 1`) gives 17.3 fps
+   instead of 15.2. Per-pixel cost of translucent draws: blending runs in the fragment shader
+   (tile buffer read + blend + write per layer). Ideas: look at the PCO code of the particle
+   shaders (`PCO_DEBUG_PRINT=fs` disables the pipeline cache; find SpriteCard-like shaders) for
+   avoidable work in the blend/pack path (sRGB targets are F16 in the tile buffer: pack/unpack per
+   layer).
+2. **Punch-through → translucent for blended draws with discard** (looked at 2026-12-02, not
+   built): pco turns `discard` into ISP feedback (`lower_isp_fb` in `pco_nir_pvfio.c`), which makes
+   the draw a punch-through object (ISP waits for the shader). When the draw writes no
+   depth/stencil, is single-sampled and has no alpha-to-coverage, the discard can instead keep the
+   previous framebuffer value (`handle_early_frag` already does exactly this for early fragment
+   tests). Blocker: Zink makes depth test/write, stencil test, sample count and alpha-to-coverage
+   **dynamic state** (`zink_pipeline.c`), so the pipeline can't decide; it needs a third fragment
+   shader build chosen per draw (like the alternate FS in `pvr_gfx_select_fs_variant()`), with a
+   new `pco_data.fs` flag that skips the feedback and calls `handle_early_frag`. Caveat: an
+   occlusion query active during such a draw would count discarded samples (select the normal
+   build when a query is active). Expected gain is limited: ~10 punch-through particle draws per
+   flash frame; the expensive pass is mostly plain translucent.
+3. **Frame 337 spike** (~0.3 s, one frame, also without particles, no long GPU job): probably
+   one-off CPU work in the game; not investigated.
+4. **CPU side in the lighter parts of the demo**: one submit per frame, one frame in flight
+   (`dri_flush` throttle), the HL2 main thread is ~55% busy; ToGL calls `glClientWaitSync` 4 times
+   per frame.
+5. Compiler: register pressure / copy coalescing in `pco_ra.c` (see *Performance tuning
+   (2026-12-01)*, "Remaining ideas").
+
+**Source trees:** kernel `linux-7.4/` (branch `jh7110-7.4`, `make export-7.4` writes the patches;
+`make deb-7.4 PKGREV=6` for the next kernel), Mesa `mesa/mesa-git` branch `jh7110` (patches
+exported with `git format-patch --zero-commit --no-signature --no-numbered --start-number N` into
+`mesa/patches-git9a2b374/`; build: `SRCDIR=mesa-git PKGVER=26.3.0~git9a2b374+ayie PKGREV=<n>
+mesa/build.sh`, next free rev: 35). Mesa's `AGENTS.md`: no generated code comments, commit
+message = title + `Generated-by: LLM`. Debug/experiment branches: `exp-barriers`,
+`exp-barriers-wip2`, `dbg-draws`, `night-experiments`.
+
 ## Goal
 
 1. HDMI output with GPU acceleration on the StarFive VisionFive 2 (JH7110), running Debian 13
@@ -1019,3 +1083,7 @@ Newest entry at the bottom. Per entry: date, what was tried, result (✅/❌), w
   during this work (23:26 idle during scp, ~23:28 4 s after an HL2 start right after the boot, the
   second one left the board hung until a power cycle); no kernel messages, same pattern as the
   known power supply resets.
+- **2026-12-02 01:00**: punch-through → translucent conversion looked at, not built (Zink makes
+  depth/stencil/sample state dynamic, needs a per-draw FS variant; design in *Where to continue*,
+  item 2). New section *Where to continue* at the top of this file. Board left on kernel
+  `7.4.0-rc1-5` + Mesa `ayie-32`, HL2 `mat_queue_mode 2`.
