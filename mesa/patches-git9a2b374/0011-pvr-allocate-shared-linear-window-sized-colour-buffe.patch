@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bas=20Magr=C3=A9?= <bas@opvolger.net>
+Date: Tue, 1 Dec 2026 03:59:49 +0100
+Subject: [PATCH] pvr: allocate shared linear window-sized colour buffers on
+ the display device
+
+Generated-by: LLM
+---
+ src/imagination/vulkan/pvr_device.c | 46 +++++++++++++++++++++++++++--
+ 1 file changed, 43 insertions(+), 3 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_device.c b/src/imagination/vulkan/pvr_device.c
+index 8c5f8bea57c..0eb7bd554ce 100644
+--- a/src/imagination/vulkan/pvr_device.c
++++ b/src/imagination/vulkan/pvr_device.c
+@@ -27,6 +27,8 @@
+  * SOFTWARE.
+  */
+ 
++#include "drm-uapi/drm_fourcc.h"
++#include "util/u_debug.h"
+ #include "pvr_device.h"
+ 
+ #include <assert.h>
+@@ -244,6 +246,8 @@ VkResult pvr_AllocateMemory(VkDevice _device,
+                             VkDeviceMemory *pMem)
+ {
+    const VkImportMemoryFdInfoKHR *fd_info = NULL;
++   const VkMemoryDedicatedAllocateInfo *dedicated_info = NULL;
++   const VkExportMemoryAllocateInfo *export_info = NULL;
+    VK_FROM_HANDLE(pvr_device, device, _device);
+    enum pvr_winsys_bo_type type = PVR_WINSYS_BO_TYPE_GPU;
+    struct pvr_device_memory *mem;
+@@ -292,11 +296,10 @@ VkResult pvr_AllocateMemory(VkDevice _device,
+          fd_info = ext;
+          break;
+       case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO:
++         export_info = ext;
+          break;
+       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
+-         /* We don't have particular optimizations associated with memory
+-          * allocations that won't be suballocated to multiple resources.
+-          */
++         dedicated_info = ext;
+          break;
+       case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO:
+          /* We're not yet using any of the flags provided. */
+@@ -307,6 +310,34 @@ VkResult pvr_AllocateMemory(VkDevice _device,
+       }
+    }
+ 
++   /* A shared, linear, window-sized colour buffer is what a Wayland
++    * compositor wants to scan out directly (e.g. the back buffers that EGL
++    * via Zink allocates for a fullscreen window). Allocate it on the display
++    * device too, so that a display controller that can only scan out
++    * contiguous memory below 4 GiB (JH7110 DC8200, no IOMMU) can import it;
++    * otherwise the compositor has to copy every frame.
++    */
++   bool scanout_candidate = false;
++   if (type == PVR_WINSYS_BO_TYPE_GPU && device->ws->display_fd >= 0 &&
++       !(fd_info && fd_info->handleType) && export_info &&
++       (export_info->handleTypes &
++        VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) &&
++       dedicated_info && dedicated_info->image != VK_NULL_HANDLE &&
++       !debug_get_bool_option("PVR_NO_SCANOUT_ALLOC", false)) {
++      VK_FROM_HANDLE(pvr_image, image, dedicated_info->image);
++
++      if (image->vk.image_type == VK_IMAGE_TYPE_2D &&
++          image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
++          image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR &&
++          (image->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
++          image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
++          (uint64_t)image->vk.extent.width * image->vk.extent.height >=
++             1280 * 720) {
++         type = PVR_WINSYS_BO_TYPE_DISPLAY;
++         scanout_candidate = true;
++      }
++   }
++
+    if (fd_info && fd_info->handleType) {
+       assert(
+          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+@@ -370,6 +401,15 @@ VkResult pvr_AllocateMemory(VkDevice _device,
+                                               type,
+                                               ws_flags,
+                                               &mem->bo);
++      /* Display (CMA) memory can run out: fall back to normal memory. */
++      if (result != VK_SUCCESS && scanout_candidate) {
++         result = device->ws->ops->buffer_create(device->ws,
++                                                 pAllocateInfo->allocationSize,
++                                                 alignment,
++                                                 PVR_WINSYS_BO_TYPE_GPU,
++                                                 ws_flags,
++                                                 &mem->bo);
++      }
+       if (result != VK_SUCCESS)
+          goto err_vk_device_memory_destroy;
+    }
+-- 
+2.56.1
+

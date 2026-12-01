@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bas=20Magr=C3=A9?= <bas@opvolger.net>
+Date: Tue, 1 Dec 2026 03:59:49 +0100
+Subject: [PATCH] pvr: allocate WSI memory on the display device without
+ VK_KHR_display
+
+Generated-by: LLM
+---
+ src/imagination/vulkan/pvr_physical_device.c | 16 ++++++++++++++--
+ src/imagination/vulkan/pvr_wsi.c             |  8 +++++++-
+ 2 files changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_physical_device.c b/src/imagination/vulkan/pvr_physical_device.c
+index c100c9ca899..3f4388d9f5c 100644
+--- a/src/imagination/vulkan/pvr_physical_device.c
++++ b/src/imagination/vulkan/pvr_physical_device.c
+@@ -21,6 +21,7 @@
+ #include "util/os_misc.h"
+ 
+ #include "vk_util.h"
++#include "util/u_debug.h"
+ #include "vk_log.h"
+ 
+ #include "hwdef/pvr_hw_utils.h"
+@@ -1317,7 +1318,18 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
+       goto err_out;
+    }
+ 
+-   if (instance->vk.enabled_extensions.KHR_display && drm_display_device) {
++   /* The display device is also opened without VK_KHR_display: the winsys
++    * then allocates WSI (swapchain) memory as dumb buffers of the display
++    * controller and imports them, so that a compositor can scan the client's
++    * buffers out directly. A display controller without an IOMMU (e.g. the
++    * JH7110's DC8200, which only addresses 32 bits) cannot import the GPU's
++    * own non-contiguous buffers, so without this every fullscreen frame is
++    * copied by the compositor. Set PVR_NO_WSI_DISPLAY_ALLOC=1 to disable.
++    */
++   const bool khr_display = instance->vk.enabled_extensions.KHR_display;
++   if (drm_display_device &&
++       (khr_display ||
++        !debug_get_bool_option("PVR_NO_WSI_DISPLAY_ALLOC", false))) {
+       display_path = vk_strdup(&instance->vk.alloc,
+                                drm_display_device->nodes[DRM_NODE_PRIMARY],
+                                VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
+@@ -1347,7 +1359,7 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
+    pdevice->render_devid = render_stat.st_rdev;
+ 
+    result =
+-      pvr_winsys_create(render_path, display_path, true,
++      pvr_winsys_create(render_path, display_path, khr_display,
+                         &instance->vk.alloc, &ws);
+    if (result != VK_SUCCESS)
+       goto err_vk_free_display_path;
+diff --git a/src/imagination/vulkan/pvr_wsi.c b/src/imagination/vulkan/pvr_wsi.c
+index 55132ab6127..2c7f6927996 100644
+--- a/src/imagination/vulkan/pvr_wsi.c
++++ b/src/imagination/vulkan/pvr_wsi.c
+@@ -73,7 +73,13 @@ VkResult pvr_wsi_init(struct pvr_physical_device *pdevice)
+                             pvr_physical_device_to_handle(pdevice),
+                             pvr_wsi_proc_addr,
+                             &pdevice->vk.instance->alloc,
+-                            pdevice->ws->display_fd,
++                            /* Only VK_KHR_display needs the display device
++                             * in the WSI; otherwise the winsys just
++                             * allocates swapchain memory from it.
++                             */
++                            pdevice->instance->vk.enabled_extensions.KHR_display
++                               ? pdevice->ws->display_fd
++                               : -1,
+                             &pdevice->instance->drirc.options,
+                             &(struct wsi_device_options){ .sw_device = false });
+    if (result != VK_SUCCESS)
+-- 
+2.56.1
+
