@@ -406,8 +406,9 @@ Same game settings throughout: HL2 ToGL build, `-fullscreen -w 1280 -h 720`, `ma
 | Mesa **ayie-15**: `0012` (zink) + `0013` (pco) (ours) | versions a single descriptor check at draw time too (the present blit 1280x720 → 1920x1080 lost its inline null-descriptor test: 6.9 → 5.2 ms per frame); zink: a blit with an inactive render condition counts as a whole-resource blit | **44.8** | **19.12** (+3.7%) |
 | Mesa **ayie-18**: `0014` (ours) | the alternate fragment shader (already built without the colour write enable select, chosen per draw) is now also built without the copy for failing descriptor checks (`if (false)` folds away: no branch, no joining moves, fewer temps → more tasks in flight); chosen only when the draw time checks pass, else the full shader runs. `PVR_NO_ALT_FS_UNCHECKED=1` disables it | **52.9** | **20.69** (+8.2%) |
 
-Second map, same settings: `d1_canals_02` (start, tunnel looking out to a lit area) **39.4 fps**
-with ayie-15 (the closed vendor stack did 18 fps there, see *Phase C result*); picture checked.
+Second map, same settings: `d1_canals_02` (start, tunnel looking out to a lit area) 39.4 fps with
+ayie-15, **44.7 fps** with ayie-18 (the closed vendor stack did 18 fps there, see *Phase C
+result*); picture checked.
 
 ¹ measured with `mat_picmip 2` left in `config.cfg` by an earlier test; with the original `mat_picmip 0`
 the same build gives 15.95 (timedemo). ² noisy, see above.
