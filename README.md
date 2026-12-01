@@ -37,7 +37,7 @@
 | Mesa (PowerVR Vulkan + Zink) | ✅ | Mesa 26.3.0 in /opt; KDE (kwin) composites with "zink Vulkan 1.2 (PowerVR BXE-4-32)", see `shots/phase-b-kde-fastfetch-powervr.png` |
 | Half-Life 2 (open stack) | ✅ slow | ToGL build on Zink/PowerVR, Mesa 26.3.0 rev 10: ~3.5 fps (desktop session), ~4.5–5 fps (KMS) |
 | **Half-Life 2 (open stack, tuned 2026-12-01)** | ✅ **~52.9 fps** | `d1_canals_01` 1280x720 fullscreen in KDE (1920x1080 desktop): GPU at 594 MHz (kernel `7.4.0-rc1-4`, patch 0043) + `mesa-jh7110 26.3.0~git9a2b374+ayie-18` (direct scanout, fork pco patches, descriptor check versioning + unchecked alternate FS); timedemo 20.69 fps. See *Performance tuning (2026-12-01)* |
-| **Half-Life 2 (round 2, 2026-12-01 evening)** | ✅ | kernel `7.4.0-rc1-5` (0044: TA/3D overlap) + `ayie-30` (0015 no CPU wait at submit, 0016 RT dataset ring): `new_demo` 13.67 → **14.32 fps**, `bench` timedemo 20.69 → **21.76 fps**; with `mat_queue_mode 2` (now in `config.cfg`) `new_demo` **14.62 fps**. See *Performance tuning, round 2* |
+| **Half-Life 2 (round 2, 2026-12-01 evening)** | ✅ | kernel `7.4.0-rc1-5` (0044: TA/3D overlap) + `ayie-30` (0015 no CPU wait at submit, 0016 RT dataset ring): `new_demo` 13.67 → **14.32 fps**, `bench` timedemo 20.69 → **21.76 fps**; with `mat_queue_mode 2` (now in `config.cfg`) `new_demo` **14.62 fps**; with `ayie-32` (0017 pipeline cache, warm) **15.24 fps**, p99 frame time 279 → 196 ms. See *Performance tuning, round 2* |
 | **Half-Life 2 (open stack + PowerVR perf fork, phase D)** | ✅ ~26–28 fps (superseded) | Mesa main `9a2b374` + ayiejosh perf series + our patches (`mesa-jh7110 26.3.0~git9a2b374+ayie-2`, installed): ~28 fps KMS, ~26 fps KDE fullscreen 1280x720, timedemo 11.75 fps avg (`shots/ayie2-hl2-kwin-fs.png`) |
 | **Half-Life 2 (vendor stack, phase C)** | ✅ **18–53 fps** | togles build on Imagination's closed GLES 3.2 + vendor kernel 6.12.5-vf2: `shots/phase-c-hl2-togles-53fps.png` |
 | **HDMI audio (open stack, phase E)** | ✅ | kernel `7.4.0-rc1-3` (patches 0040-0042): ALSA card `StarFive-HDMI-Sound-Card`, PipeWire default sink; verified with the HDMI capture card (1 kHz/440 Hz, 48/32 kHz, L/R correct) |
@@ -521,12 +521,8 @@ frames.
 Where the rest of the frame goes (CPU side, `perf -e cpu-clock` + thread state sampling + gdb):
 - **Pipeline compiles during the demo: 49 pipelines, 4.4 s of the 31 s** (spirv+link 0.8 s,
   NIR lowering 2.4 s, pco backend 1.5 s over all 67 pipelines of a run), on the Gallium driver
-  thread, which the main thread waits for at every swap. pvr ignores `VkPipelineCache`, so every run
-  compiles everything again. **Biggest remaining item**: caching compiled pipelines in pvr (via
-  `vk_pipeline_cache` objects; Zink already stores the cache to disk) would save up to ~4 s per run
-  (and the stutter on every later visit of a level). Not done: the cache key needs the full pipeline
-  state that the lowering reads (`pCreateInfo`, layout, `vk_graphics_pipeline_state`, MRT setup),
-  and the lowered fragment NIR is used after compiling (coefficient program, alternate FS).
+  thread, which the main thread waits for at every swap. pvr ignored `VkPipelineCache`, so every
+  run compiled everything again. **Fixed by Mesa 0017** (see *Pipeline cache* below).
 - One submit per frame (Zink flushes at swap) and a throttle of one frame in flight
   (`dri_flush`): in the lighter parts of the demo the next frame arrives 1-17 ms after the GPU went
   idle, so those parts are CPU bound. HL2 main thread: ~55% running, ~27% in the swap throttle,
@@ -534,6 +530,44 @@ Where the rest of the frame goes (CPU side, `perf -e cpu-clock` + thread state s
 - `mat_queue_mode 2` (multithreaded material system; `config.cfg` had `0`): 14.32 → 14.62-14.66
   fps. **Set to 2 in `config.cfg` on the board** (user decision, 2026-12-01; old file
   `~/hl2-config.cfg.mqm0`). Measurements in the table above are with `0`.
+
+### Pipeline cache (Mesa 0017, `ayie-32`)
+
+pvr now stores the compile result of a graphics pipeline in the `VkPipelineCache` it is given, as
+a `vk_raw_data_cache_object` (route "driver-own cache" like radv/anv; the common
+`vk_shader`/shader-object framework would need pvr's whole draw path reworked). Stored: VS, FS and
+alternate FS binaries with their `pco_data` (descriptor binding arrays included), whether the FS
+passthrough was built, and the FS input info the coefficient program needs (`inputs_read` +
+interpolation per varying, instead of the NIR). Key (blake3): the shader stage hashes
+(`vk_pipeline_hash_shader_stage`), the pipeline flags, every `vk_graphics_pipeline_state`
+sub-state by value (state structs are zeroed before filling, so padding is stable), the pipeline
+layout (hashed field by field: pvr doesn't fill the set layout `blake3`), `enabled_features`,
+`PVR_DEBUG` and the env vars that change compiling (`PCO_DEBUG`, `PCO_SKIP_PASSES`,
+`PVR_NO_ROBUST_BUFFER_ACCESS`, `PVR_NO_ALT_FS_UNCHECKED`). Not cached: legacy render passes,
+capture-statistics/IR flags, libraries, immutable samplers, `PCO_DEBUG_PRINT`.
+`PVR_NO_PIPELINE_CACHE=1` disables it. Second level: Mesa's disk cache (via the runtime), and Zink
+stores the cache too. A new driver build invalidates it (cache UUID = build id); it takes **two
+runs** to be fully warm (part of the disk cache writes of the first run are lost when HL2 exits,
+and Zink loads its cache asynchronously). Cached run: 65 of 65 pipelines from the cache, 0.5 s
+instead of ~4.9 s.
+
+With `mat_queue_mode 2` (now the game setting), same build, warm cache vs `PVR_NO_PIPELINE_CACHE=1`:
+
+| `new_demo` | no cache | cache |
+| --- | --- | --- |
+| average fps | 14.60 | **15.24** |
+| median frame time | 70.1 ms | 69.6 ms |
+| p95 | 120 ms | **93 ms** |
+| p99 | 279 ms | **196 ms** |
+| worst frame | 390 ms | 321 ms |
+| frames > 150 ms | 14 | **8** |
+
+(per-frame times from `GALLIUM_HUD=frametime` with `GALLIUM_HUD_PERIOD=0` and
+`GALLIUM_HUD_DUMP_DIR`, last 444 samples = the demo.) The user noticed the game running smoother.
+The spikes at frames 16, 31, 33 and 53 were pipeline compiles and are gone; the remaining spikes
+(frames ~110-124 and 337, 150-320 ms) are the same with and without the cache, so something else
+(not found yet; gdb breakpoint counting slows the game too much to find it). Picture checked at 3
+points with a warm cache (the white flash at ~10 s is the game's shock damage effect).
 
 Tried, no gain: Zink `fence_finish` without a TC sync when the fence is already flushed (14.32 →
 14.30/14.34; `glClientWaitSync` is called 4 times per frame by ToGL).
@@ -961,3 +995,8 @@ Newest entry at the bottom. Per entry: date, what was tried, result (✅/❌), w
   `~/initrd.img-7.4.0-rc1-jh7110.orig` are leftovers of a manual module test. Mesa experiment and
   debug-print branches in `mesa/mesa-git`: `exp-barriers`, `exp-barriers-wip2` (PVRBAR/PVRQ/PVRPIPE
   prints, Zink fence fast path).
+- **2026-12-01 23:50**: Mesa 0017, pipeline cache in pvr (`ayie-32` installed): `new_demo` 14.60 →
+  15.24 fps (warm), p99 frame time 279 → 196 ms, frames > 150 ms 14 → 8. Two silent board resets
+  during this work (23:26 idle during scp, ~23:28 4 s after an HL2 start right after the boot, the
+  second one left the board hung until a power cycle); no kernel messages, same pattern as the
+  known power supply resets.

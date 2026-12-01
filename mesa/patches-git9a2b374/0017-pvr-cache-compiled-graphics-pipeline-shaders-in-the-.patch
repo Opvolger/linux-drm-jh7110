@@ -1,0 +1,708 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bas=20Magr=C3=A9?= <bas@opvolger.net>
+Date: Tue, 1 Dec 2026 23:58:09 +0100
+Subject: [PATCH] pvr: cache compiled graphics pipeline shaders in the pipeline
+ cache
+
+Generated-by: LLM
+---
+ src/imagination/pco/pco.h                  |   6 +
+ src/imagination/pco/pco_binary.c           |  30 ++
+ src/imagination/vulkan/pvr_arch_pipeline.c | 489 +++++++++++++++++++--
+ 3 files changed, 498 insertions(+), 27 deletions(-)
+
+diff --git a/src/imagination/pco/pco.h b/src/imagination/pco/pco.h
+index 71b1eccf8e3..752bfc23119 100644
+--- a/src/imagination/pco/pco.h
++++ b/src/imagination/pco/pco.h
+@@ -55,6 +55,12 @@ pco_data *pco_shader_data(pco_shader *shader);
+ 
+ unsigned pco_shader_binary_size(pco_shader *shader);
+ const void *pco_shader_binary_data(pco_shader *shader);
++pco_shader *pco_shader_create_from_binary(pco_ctx *ctx,
++                                          void *mem_ctx,
++                                          mesa_shader_stage stage,
++                                          const pco_data *data,
++                                          const void *binary,
++                                          unsigned binary_size);
+ 
+ void pco_validate_shader(pco_shader *shader, const char *when);
+ 
+diff --git a/src/imagination/pco/pco_binary.c b/src/imagination/pco/pco_binary.c
+index 7c9aaf0fb35..6283a163170 100644
+--- a/src/imagination/pco/pco_binary.c
++++ b/src/imagination/pco/pco_binary.c
+@@ -14,11 +14,13 @@
+ #include "pco_internal.h"
+ #include "pco_isa.h"
+ #include "pco_map.h"
++#include "util/ralloc.h"
+ #include "util/u_dynarray.h"
+ 
+ #include <assert.h>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <string.h>
+ 
+ /**
+  * \brief Encodes instruction group alignment.
+@@ -158,3 +160,31 @@ const void *pco_shader_binary_data(pco_shader *shader)
+       return NULL;
+    return shader->binary.data;
+ }
++
++pco_shader *pco_shader_create_from_binary(pco_ctx *ctx,
++                                          void *mem_ctx,
++                                          mesa_shader_stage stage,
++                                          const pco_data *data,
++                                          const void *binary,
++                                          unsigned binary_size)
++{
++   pco_shader *shader = rzalloc_size(mem_ctx, sizeof(*shader));
++   if (!shader)
++      return NULL;
++
++   shader->ctx = ctx;
++   shader->stage = stage;
++   shader->is_grouped = true;
++   shader->is_legalized = true;
++   shader->data = *data;
++   list_inithead(&shader->funcs);
++
++   util_dynarray_init(&shader->binary, shader);
++   void *dst = util_dynarray_grow_bytes(&shader->binary, 1, binary_size);
++   if (!dst)
++      return NULL;
++
++   memcpy(dst, binary, binary_size);
++
++   return shader;
++}
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index 196d2f6a089..d7ca86caa84 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -56,7 +56,9 @@
+ #include "pvr_types.h"
+ #include "pvr_usc.h"
+ 
++#include "util/blob.h"
+ #include "util/log.h"
++#include "util/mesa-blake3.h"
+ #include "util/u_debug.h"
+ #include "util/macros.h"
+ #include "util/ralloc.h"
+@@ -69,6 +71,7 @@
+ #include "vk_graphics_state.h"
+ #include "vk_log.h"
+ #include "vk_object.h"
++#include "vk_pipeline.h"
+ #include "vk_pipeline_cache.h"
+ #include "vk_pipeline_layout.h"
+ #include "vk_render_pass.h"
+@@ -1609,16 +1612,37 @@ static void pvr_graphics_pipeline_setup_vertex_dma(
+    }
+ }
+ 
++struct pvr_fs_input_info {
++   uint64_t inputs_read;
++   uint8_t interp[VARYING_SLOT_MAX];
++};
++
++static void pvr_fs_input_info_init(struct pvr_fs_input_info *info,
++                                   nir_shader *fs)
++{
++   memset(info, 0, sizeof(*info));
++   info->inputs_read = fs->info.inputs_read;
++
++   uint64_t varyings_used =
++      fs->info.inputs_read & BITFIELD64_RANGE(VARYING_SLOT_VAR0, MAX_VARYING);
++   u_foreach_bit64 (varying, varyings_used) {
++      nir_variable *var =
++         nir_find_variable_with_location(fs, nir_var_shader_in, varying);
++      assert(var);
++      info->interp[varying] = var->data.interpolation;
++   }
++}
++
+ static void pvr_graphics_pipeline_setup_fragment_coeff_program(
+    struct pvr_graphics_pipeline *gfx_pipeline,
+-   nir_shader *fs)
++   const struct pvr_fs_input_info *fs)
+ {
+    struct pvr_fragment_shader_state *fragment_state =
+       &gfx_pipeline->shader_state.fragment;
+    struct pvr_pds_coeff_loading_program *frag_coeff_program =
+       &fragment_state->pds_coeff_program;
+ 
+-   uint64_t varyings_used = fs->info.inputs_read &
++   uint64_t varyings_used = fs->inputs_read &
+                             BITFIELD64_RANGE(VARYING_SLOT_VAR0, MAX_VARYING);
+    pco_vs_data *vs_data = &gfx_pipeline->vs_data.vs;
+    pco_fs_data *fs_data = &gfx_pipeline->fs_data.fs;
+@@ -1670,10 +1694,6 @@ static void pvr_graphics_pipeline_setup_fragment_coeff_program(
+    }
+ 
+    u_foreach_bit64 (varying, varyings_used) {
+-      nir_variable *var =
+-         nir_find_variable_with_location(fs, nir_var_shader_in, varying);
+-      assert(var);
+-
+       pco_range *cf_range = &fs_data->varyings[varying];
+       assert(cf_range->count > 0);
+       assert(!(cf_range->start % ROGUE_USC_COEFFICIENT_SET_SIZE));
+@@ -1713,7 +1733,7 @@ static void pvr_graphics_pipeline_setup_fragment_coeff_program(
+          douti_src.f16 = false;
+          douti_src.f16_offset = douti_src.f32_offset;
+ 
+-         switch (var->data.interpolation) {
++         switch (fs->interp[varying]) {
+          case INTERP_MODE_SMOOTH:
+             douti_src.perspective = true;
+             FALLTHROUGH;
+@@ -3115,7 +3135,7 @@ pvr_build_alt_fragment_variant(struct pvr_device *device,
+                                struct vk_pipeline_layout *layout,
+                                struct pvr_graphics_pipeline *gfx_pipeline,
+                                pco_shader *alt_fs,
+-                               nir_shader *alt_nir,
++                               const struct pvr_fs_input_info *alt_inputs,
+                                uint32_t cache_line_size)
+ {
+    struct pvr_fragment_shader_state *slot =
+@@ -3130,7 +3150,7 @@ pvr_build_alt_fragment_variant(struct pvr_device *device,
+    if (!pvr_fs_variants_compatible(&checked_data, &gfx_pipeline->fs_data))
+       goto err_destroy_data;
+ 
+-   pvr_graphics_pipeline_setup_fragment_coeff_program(gfx_pipeline, alt_nir);
++   pvr_graphics_pipeline_setup_fragment_coeff_program(gfx_pipeline, alt_inputs);
+ 
+    result = pvr_gpu_upload_usc(device,
+                                pco_shader_binary_data(alt_fs),
+@@ -3177,6 +3197,373 @@ restore:
+    *slot = checked_state;
+ }
+ 
++#define PVR_GFX_CACHE_BLOB_VERSION 1u
++
++#define pvr_hash_value(ctx, v) _mesa_blake3_update((ctx), &(v), sizeof(v))
++
++static void pvr_hash_substate(struct mesa_blake3 *ctx, const void *ptr, size_t size)
++{
++   const uint8_t present = ptr != NULL;
++
++   pvr_hash_value(ctx, present);
++   if (ptr)
++      _mesa_blake3_update(ctx, ptr, size);
++}
++
++static void pvr_hash_gfx_state(struct mesa_blake3 *ctx,
++                               const struct vk_graphics_pipeline_state *state)
++{
++   pvr_hash_value(ctx, state->dynamic);
++   pvr_hash_value(ctx, state->shader_stages);
++   pvr_hash_value(ctx, state->pipeline_flags);
++   pvr_hash_value(ctx, state->feedback_loop_not_input_only);
++   pvr_hash_value(ctx, state->rasterization_order_access);
++
++   pvr_hash_substate(ctx, state->vi, sizeof(*state->vi));
++   pvr_hash_substate(ctx, state->ia, sizeof(*state->ia));
++   pvr_hash_substate(ctx, state->ts, sizeof(*state->ts));
++   pvr_hash_substate(ctx, state->vp, sizeof(*state->vp));
++   pvr_hash_substate(ctx, state->dr, sizeof(*state->dr));
++   pvr_hash_substate(ctx, state->rs, sizeof(*state->rs));
++   pvr_hash_substate(ctx, state->fsr, sizeof(*state->fsr));
++   pvr_hash_substate(ctx, state->ds, sizeof(*state->ds));
++   pvr_hash_substate(ctx, state->cb, sizeof(*state->cb));
++   pvr_hash_substate(ctx, state->ial, sizeof(*state->ial));
++   pvr_hash_substate(ctx, state->cal, sizeof(*state->cal));
++   pvr_hash_substate(ctx, state->mv, sizeof(*state->mv));
++   pvr_hash_substate(ctx, state->rp, sizeof(*state->rp));
++
++   if (state->ms) {
++      struct vk_multisample_state ms = *state->ms;
++
++      ms.sample_locations = NULL;
++      pvr_hash_substate(ctx, &ms, sizeof(ms));
++      pvr_hash_substate(ctx,
++                        state->ms->sample_locations,
++                        sizeof(*state->ms->sample_locations));
++   } else {
++      pvr_hash_substate(ctx, NULL, 0);
++   }
++}
++
++static bool pvr_hash_set_layout(struct mesa_blake3 *ctx,
++                                struct vk_descriptor_set_layout *vk_layout)
++{
++   pvr_hash_substate(ctx, vk_layout, 0);
++   if (!vk_layout)
++      return true;
++
++   const struct pvr_descriptor_set_layout *layout =
++      vk_to_pvr_descriptor_set_layout(vk_layout);
++
++   if (layout->immutable_sampler_count)
++      return false;
++
++   pvr_hash_value(ctx, layout->vk.flags);
++   pvr_hash_value(ctx, layout->vk.dynamic_descriptor_count);
++   pvr_hash_value(ctx, layout->flags);
++   pvr_hash_value(ctx, layout->descriptor_count);
++   pvr_hash_value(ctx, layout->dynamic_buffer_count);
++   pvr_hash_value(ctx, layout->binding_count);
++   pvr_hash_value(ctx, layout->stage_flags);
++   pvr_hash_value(ctx, layout->size);
++
++   for (uint32_t b = 0; b < layout->binding_count; b++) {
++      const struct pvr_descriptor_set_layout_binding *binding =
++         &layout->bindings[b];
++
++      if (binding->immutable_sampler_count)
++         return false;
++
++      pvr_hash_value(ctx, binding->type);
++      pvr_hash_value(ctx, binding->flags);
++      pvr_hash_value(ctx, binding->stage_flags);
++      pvr_hash_value(ctx, binding->descriptor_count);
++      pvr_hash_value(ctx, binding->offset);
++      pvr_hash_value(ctx, binding->dynamic_buffer_idx);
++      pvr_hash_value(ctx, binding->stride);
++   }
++
++   return true;
++}
++
++static void pvr_hash_env(struct mesa_blake3 *ctx, const char *name)
++{
++   const char *value = getenv(name);
++
++   _mesa_blake3_update(ctx, name, strlen(name) + 1);
++   if (value)
++      _mesa_blake3_update(ctx, value, strlen(value) + 1);
++   else
++      _mesa_blake3_update(ctx, "", 1);
++}
++
++static bool
++pvr_graphics_pipeline_cache_key(const struct pvr_device *device,
++                                const VkGraphicsPipelineCreateInfo *pCreateInfo,
++                                const struct pvr_graphics_pipeline *gfx_pipeline,
++                                const struct vk_graphics_pipeline_state *state,
++                                blake3_hash key)
++{
++   const struct vk_pipeline_layout *layout = gfx_pipeline->base.layout;
++   const VkPipelineCreateFlags2KHR uncacheable_flags =
++      VK_PIPELINE_CREATE_2_CAPTURE_STATISTICS_BIT_KHR |
++      VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR |
++      VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR;
++
++   if (pCreateInfo->renderPass != VK_NULL_HANDLE ||
++       (gfx_pipeline->base.pipeline_flags & uncacheable_flags) ||
++       vk_find_struct_const(pCreateInfo->pNext,
++                            PIPELINE_LIBRARY_CREATE_INFO_KHR) ||
++       debug_get_bool_option("PVR_NO_PIPELINE_CACHE", false) ||
++       getenv("PCO_DEBUG_PRINT")) {
++      return false;
++   }
++
++   struct mesa_blake3 ctx;
++   static const char tag[] = "pvr-graphics-pipeline";
++   const uint32_t version = PVR_GFX_CACHE_BLOB_VERSION;
++
++   _mesa_blake3_init(&ctx);
++   _mesa_blake3_update(&ctx, tag, sizeof(tag));
++   pvr_hash_value(&ctx, version);
++   pvr_hash_value(&ctx, gfx_pipeline->base.pipeline_flags);
++
++   for (mesa_shader_stage stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
++      const size_t stage_index = gfx_pipeline->stage_indices[stage];
++      blake3_hash stage_hash;
++
++      if (stage_index == ~0)
++         continue;
++
++      vk_pipeline_hash_shader_stage(gfx_pipeline->base.pipeline_flags,
++                                    &pCreateInfo->pStages[stage_index],
++                                    NULL,
++                                    stage_hash);
++      pvr_hash_value(&ctx, stage);
++      pvr_hash_value(&ctx, stage_hash);
++   }
++
++   pvr_hash_gfx_state(&ctx, state);
++
++   pvr_hash_value(&ctx, layout->create_flags);
++   pvr_hash_value(&ctx, layout->set_count);
++   pvr_hash_value(&ctx, layout->push_descriptor_idx);
++   pvr_hash_value(&ctx, layout->push_range_count);
++   _mesa_blake3_update(&ctx,
++                       layout->push_ranges,
++                       sizeof(layout->push_ranges[0]) *
++                          layout->push_range_count);
++   for (uint32_t set = 0; set < layout->set_count; set++) {
++      if (!pvr_hash_set_layout(&ctx, layout->set_layouts[set]))
++         return false;
++   }
++
++   pvr_hash_value(&ctx, device->vk.enabled_features);
++   pvr_hash_value(&ctx, PVR_DEBUG);
++   pvr_hash_env(&ctx, "PCO_DEBUG");
++   pvr_hash_env(&ctx, "PCO_SKIP_PASSES");
++   pvr_hash_env(&ctx, "PVR_NO_ROBUST_BUFFER_ACCESS");
++   pvr_hash_env(&ctx, "PVR_NO_ALT_FS_UNCHECKED");
++
++   _mesa_blake3_final(&ctx, key);
++
++   return true;
++}
++
++static void pvr_blob_write_shader(struct blob *blob, pco_shader *shader)
++{
++   blob_write_uint8(blob, shader != NULL);
++   if (!shader)
++      return;
++
++   const pco_data *data = pco_shader_data(shader);
++   blob_write_bytes(blob, data, sizeof(*data));
++
++   for (unsigned u = 0; u < ARRAY_SIZE(data->common.desc_sets); ++u) {
++      const pco_descriptor_set_data *set = &data->common.desc_sets[u];
++
++      blob_write_uint8(blob, set->bindings != NULL);
++      if (set->bindings) {
++         blob_write_bytes(blob,
++                          set->bindings,
++                          sizeof(*set->bindings) * set->binding_count);
++      }
++   }
++
++   const uint32_t size = pco_shader_binary_size(shader);
++   blob_write_uint32(blob, size);
++   blob_write_bytes(blob, pco_shader_binary_data(shader), size);
++}
++
++static bool pvr_blob_read_shader(struct blob_reader *blob,
++                                 pco_ctx *pco_ctx,
++                                 void *mem_ctx,
++                                 mesa_shader_stage stage,
++                                 pco_shader **shader_out)
++{
++   *shader_out = NULL;
++
++   if (!blob_read_uint8(blob))
++      return !blob->overrun;
++
++   pco_data data;
++   blob_copy_bytes(blob, &data, sizeof(data));
++
++   for (unsigned u = 0; u < ARRAY_SIZE(data.common.desc_sets); ++u)
++      data.common.desc_sets[u].bindings = NULL;
++
++   for (unsigned u = 0; u < ARRAY_SIZE(data.common.desc_sets); ++u) {
++      pco_descriptor_set_data *set = &data.common.desc_sets[u];
++
++      if (!blob_read_uint8(blob))
++         continue;
++
++      const size_t size = sizeof(*set->bindings) * set->binding_count;
++      const void *bindings = blob_read_bytes(blob, size);
++      if (blob->overrun)
++         break;
++
++      set->bindings = rzalloc_array_size(NULL,
++                                         sizeof(*set->bindings),
++                                         set->binding_count);
++      if (!set->bindings)
++         break;
++
++      memcpy(set->bindings, bindings, size);
++   }
++
++   const uint32_t binary_size = blob_read_uint32(blob);
++   const void *binary = blob_read_bytes(blob, binary_size);
++
++   if (!blob->overrun) {
++      *shader_out = pco_shader_create_from_binary(pco_ctx,
++                                                  mem_ctx,
++                                                  stage,
++                                                  &data,
++                                                  binary,
++                                                  binary_size);
++   }
++
++   if (!*shader_out) {
++      pvr_pipeline_destroy_shader_data(&data);
++      return false;
++   }
++
++   return true;
++}
++
++static void
++pvr_graphics_pipeline_cache_store(struct pvr_device *device,
++                                  struct vk_pipeline_cache *cache,
++                                  const blake3_hash key,
++                                  pco_shader *vs,
++                                  pco_shader *fs,
++                                  pco_shader *alt_fs,
++                                  bool build_fs_passthrough,
++                                  const struct pvr_fs_input_info *fs_inputs,
++                                  const struct pvr_fs_input_info *alt_inputs)
++{
++   if (!cache)
++      return;
++
++   struct blob blob;
++   blob_init(&blob);
++
++   blob_write_uint32(&blob, PVR_GFX_CACHE_BLOB_VERSION);
++   blob_write_uint8(&blob, build_fs_passthrough);
++   pvr_blob_write_shader(&blob, vs);
++   pvr_blob_write_shader(&blob, fs);
++   pvr_blob_write_shader(&blob, alt_fs);
++   blob_write_bytes(&blob, fs_inputs, sizeof(*fs_inputs));
++   blob_write_bytes(&blob, alt_inputs, sizeof(*alt_inputs));
++
++   if (!blob.out_of_memory) {
++      struct vk_raw_data_cache_object *object =
++         vk_raw_data_cache_object_create(&device->vk,
++                                         key,
++                                         sizeof(blake3_hash),
++                                         blob.data,
++                                         blob.size);
++      if (object) {
++         struct vk_pipeline_cache_object *cached =
++            vk_pipeline_cache_add_object(cache, &object->base);
++         vk_pipeline_cache_object_unref(&device->vk, cached);
++      }
++   }
++
++   blob_finish(&blob);
++}
++
++static bool
++pvr_graphics_pipeline_cache_load(struct pvr_device *device,
++                                 struct vk_pipeline_cache *cache,
++                                 const blake3_hash key,
++                                 void *mem_ctx,
++                                 pco_shader **vs,
++                                 pco_shader **fs,
++                                 pco_shader **alt_fs,
++                                 bool *build_fs_passthrough,
++                                 struct pvr_fs_input_info *fs_inputs,
++                                 struct pvr_fs_input_info *alt_inputs)
++{
++   if (!cache)
++      return false;
++
++   struct vk_pipeline_cache_object *object =
++      vk_pipeline_cache_lookup_object(cache,
++                                      key,
++                                      sizeof(blake3_hash),
++                                      &vk_raw_data_cache_object_ops,
++                                      NULL);
++   if (!object)
++      return false;
++
++   pco_ctx *pco_ctx = device->pdevice->pco_ctx;
++   const struct vk_raw_data_cache_object *raw =
++      container_of(object, struct vk_raw_data_cache_object, base);
++   struct blob_reader blob;
++   bool ok = false;
++
++   *vs = *fs = *alt_fs = NULL;
++   blob_reader_init(&blob, raw->data, raw->data_size);
++
++   if (blob_read_uint32(&blob) != PVR_GFX_CACHE_BLOB_VERSION)
++      goto out;
++
++   *build_fs_passthrough = blob_read_uint8(&blob);
++
++   if (!pvr_blob_read_shader(&blob, pco_ctx, mem_ctx, MESA_SHADER_VERTEX, vs) ||
++       !pvr_blob_read_shader(&blob, pco_ctx, mem_ctx, MESA_SHADER_FRAGMENT, fs) ||
++       !pvr_blob_read_shader(&blob,
++                             pco_ctx,
++                             mem_ctx,
++                             MESA_SHADER_FRAGMENT,
++                             alt_fs)) {
++      goto out;
++   }
++
++   blob_copy_bytes(&blob, fs_inputs, sizeof(*fs_inputs));
++   blob_copy_bytes(&blob, alt_inputs, sizeof(*alt_inputs));
++
++   ok = !blob.overrun && *vs && blob.current == blob.end;
++
++out:
++   if (!ok) {
++      if (*vs)
++         pvr_pipeline_destroy_shader_data(pco_shader_data(*vs));
++      if (*fs)
++         pvr_pipeline_destroy_shader_data(pco_shader_data(*fs));
++      if (*alt_fs)
++         pvr_pipeline_destroy_shader_data(pco_shader_data(*alt_fs));
++      *vs = *fs = *alt_fs = NULL;
++   }
++
++   vk_pipeline_cache_object_unref(&device->vk, object);
++
++   return ok;
++}
++
+ static VkResult
+ pvr_graphics_pipeline_compile(struct pvr_device *const device,
+                               struct vk_pipeline_cache *cache,
+@@ -3196,6 +3583,40 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
+       &gfx_pipeline->shader_state.fragment;
+    struct usc_mrt_setup mrt_setup = { 0 };
+ 
++   pco_ctx *pco_ctx = device->pdevice->pco_ctx;
++   nir_shader *nir_shaders[MESA_SHADER_STAGES] = { 0 };
++   pco_shader *pco_shaders[MESA_SHADER_STAGES] = { 0 };
++   pco_shader **vs = &pco_shaders[MESA_SHADER_VERTEX];
++   pco_shader **fs = &pco_shaders[MESA_SHADER_FRAGMENT];
++   pco_shader *alt_fs_shader = NULL;
++   struct pvr_fs_input_info fs_inputs = { 0 };
++   struct pvr_fs_input_info alt_fs_inputs = { 0 };
++   void *shader_mem_ctx = ralloc_context(NULL);
++
++   struct pvr_pds_vertex_dma vtx_dma_descriptions[PVR_MAX_VERTEX_ATTRIB_DMAS];
++   uint32_t vtx_dma_count = 0;
++   bool build_fs_passthrough = false;
++
++   blake3_hash cache_key;
++   const bool cacheable = pvr_graphics_pipeline_cache_key(device,
++                                                          pCreateInfo,
++                                                          gfx_pipeline,
++                                                          state,
++                                                          cache_key);
++
++   if (cacheable && pvr_graphics_pipeline_cache_load(device,
++                                                     cache,
++                                                     cache_key,
++                                                     shader_mem_ctx,
++                                                     vs,
++                                                     fs,
++                                                     &alt_fs_shader,
++                                                     &build_fs_passthrough,
++                                                     &fs_inputs,
++                                                     &alt_fs_inputs)) {
++      goto compiled;
++   }
++
+    if (!pCreateInfo->renderPass) {
+       const struct vk_render_pass_state *rp = state->rp;
+       VkFormat attachment_formats[rp->color_attachment_count];
+@@ -3218,8 +3639,10 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
+                                            mrt_count,
+                                            attachment_formats,
+                                            &mrt_setup_tmp);
+-      if (result != VK_SUCCESS)
++      if (result != VK_SUCCESS) {
++         ralloc_free(shader_mem_ctx);
+          return result;
++      }
+ 
+       result =
+          pvr_arch_mrt_setup_partial_init(device,
+@@ -3229,6 +3652,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
+                                          mrt_setup_tmp.num_tile_buffers);
+       if (result != VK_SUCCESS) {
+          pvr_arch_destroy_mrt_setup(device, &mrt_setup_tmp);
++         ralloc_free(shader_mem_ctx);
+          return result;
+       }
+ 
+@@ -3243,21 +3667,10 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
+       pvr_arch_destroy_mrt_setup(device, &mrt_setup_tmp);
+    }
+ 
+-   pco_ctx *pco_ctx = device->pdevice->pco_ctx;
+-
+    nir_shader *producer = NULL;
+    nir_shader *consumer = NULL;
+    pco_data shader_data[MESA_SHADER_STAGES] = { 0 };
+    pco_data *producer_data = NULL;
+-   nir_shader *nir_shaders[MESA_SHADER_STAGES] = { 0 };
+-   pco_shader *pco_shaders[MESA_SHADER_STAGES] = { 0 };
+-   pco_shader **vs = &pco_shaders[MESA_SHADER_VERTEX];
+-   pco_shader **fs = &pco_shaders[MESA_SHADER_FRAGMENT];
+-   void *shader_mem_ctx = ralloc_context(NULL);
+-
+-   struct pvr_pds_vertex_dma vtx_dma_descriptions[PVR_MAX_VERTEX_ATTRIB_DMAS];
+-   uint32_t vtx_dma_count = 0;
+-   bool build_fs_passthrough = false;
+ 
+    for (mesa_shader_stage stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
+       size_t stage_index = gfx_pipeline->stage_indices[stage];
+@@ -3326,7 +3739,6 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
+    nir_shader *unversioned_nir[MESA_SHADER_STAGES] = { 0 };
+    nir_shader *alt_fs_nir = NULL;
+    pco_data *alt_fs_data = NULL;
+-   pco_shader *alt_fs_shader = NULL;
+    pco_data *unversioned_data[MESA_SHADER_STAGES] = { 0 };
+ 
+    for (mesa_shader_stage stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
+@@ -3447,9 +3859,29 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
+          pvr_pipeline_destroy_shader_data(alt_fs_data);
+    }
+ 
+-   if (!pCreateInfo->renderPass)
++   if (*fs)
++      pvr_fs_input_info_init(&fs_inputs, nir_shaders[MESA_SHADER_FRAGMENT]);
++   if (alt_fs_shader)
++      pvr_fs_input_info_init(&alt_fs_inputs, alt_fs_nir);
++
++   if (cacheable) {
++      pvr_graphics_pipeline_cache_store(device,
++                                        cache,
++                                        cache_key,
++                                        *vs,
++                                        *fs,
++                                        alt_fs_shader,
++                                        build_fs_passthrough,
++                                        &fs_inputs,
++                                        &alt_fs_inputs);
++   }
++
++   if (!pCreateInfo->renderPass) {
+       pvr_arch_destroy_mrt_setup(device, &mrt_setup);
++      mrt_setup.mrt_resources = NULL;
++   }
+ 
++compiled:
+    pvr_vertex_state_save(gfx_pipeline, *vs);
+ 
+    if (pCreateInfo->flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) {
+@@ -3510,9 +3942,8 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
+             nir_shader_as_str(nir_shaders[MESA_SHADER_FRAGMENT], NULL);
+       }
+ 
+-      pvr_graphics_pipeline_setup_fragment_coeff_program(
+-         gfx_pipeline,
+-         nir_shaders[MESA_SHADER_FRAGMENT]);
++      pvr_graphics_pipeline_setup_fragment_coeff_program(gfx_pipeline,
++                                                         &fs_inputs);
+ 
+       result = pvr_gpu_upload_usc(device,
+                                   pco_shader_binary_data(*fs),
+@@ -3556,7 +3987,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
+                                         layout,
+                                         gfx_pipeline,
+                                         alt_fs_shader,
+-                                        alt_fs_nir,
++                                        &alt_fs_inputs,
+                                         cache_line_size);
+       }
+    }
+@@ -3752,6 +4183,10 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
+    struct vk_render_pass_state rp_state;
+    VkResult result;
+ 
++   memset(&all_state, 0, sizeof(all_state));
++   memset(&mv_state, 0, sizeof(mv_state));
++   memset(&rp_state, 0, sizeof(rp_state));
++
+    pvr_create_renderpass_state(pCreateInfo, &mv_state, &rp_state);
+ 
+    pvr_pipeline_init(device,
