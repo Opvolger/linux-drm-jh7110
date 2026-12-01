@@ -36,7 +36,7 @@
 | GPU (IMG BXE-4-32, `drm/imagination`) | ✅ | FW v1.1 boots, `renderD128`; Vulkan 1.2 (`vulkaninfo`) |
 | Mesa (PowerVR Vulkan + Zink) | ✅ | Mesa 26.3.0 in /opt; KDE (kwin) composites with "zink Vulkan 1.2 (PowerVR BXE-4-32)", see `shots/phase-b-kde-fastfetch-powervr.png` |
 | Half-Life 2 (open stack) | ✅ slow | ToGL build on Zink/PowerVR, Mesa 26.3.0 rev 10: ~3.5 fps (desktop session), ~4.5–5 fps (KMS) |
-| **Half-Life 2 (open stack, tuned 2026-12-01)** | ✅ **~41.5 fps** | `d1_canals_01` 1280x720 fullscreen in KDE (1920x1080 desktop): GPU at 594 MHz (kernel `7.4.0-rc1-4`, patch 0043) + `mesa-jh7110 26.3.0~git9a2b374+ayie-12` (direct scanout, fork pco patches); timedemo 18.44 fps. See *Performance tuning (2026-12-01)* |
+| **Half-Life 2 (open stack, tuned 2026-12-01)** | ✅ **~44.8 fps** | `d1_canals_01` 1280x720 fullscreen in KDE (1920x1080 desktop): GPU at 594 MHz (kernel `7.4.0-rc1-4`, patch 0043) + `mesa-jh7110 26.3.0~git9a2b374+ayie-12` (direct scanout, fork pco patches, single descriptor check versioning); timedemo 19.12 fps. See *Performance tuning (2026-12-01)* |
 | **Half-Life 2 (open stack + PowerVR perf fork, phase D)** | ✅ ~26–28 fps (superseded) | Mesa main `9a2b374` + ayiejosh perf series + our patches (`mesa-jh7110 26.3.0~git9a2b374+ayie-2`, installed): ~28 fps KMS, ~26 fps KDE fullscreen 1280x720, timedemo 11.75 fps avg (`shots/ayie2-hl2-kwin-fs.png`) |
 | **Half-Life 2 (vendor stack, phase C)** | ✅ **18–53 fps** | togles build on Imagination's closed GLES 3.2 + vendor kernel 6.12.5-vf2: `shots/phase-c-hl2-togles-53fps.png` |
 | **HDMI audio (open stack, phase E)** | ✅ | kernel `7.4.0-rc1-3` (patches 0040-0042): ALSA card `StarFive-HDMI-Sound-Card`, PipeWire default sink; verified with the HDMI capture card (1 kHz/440 Hz, 48/32 kHz, L/R correct) |
@@ -386,7 +386,7 @@ Kept (fastest so far, as asked): **phase D: `keep/mesa-jh7110_26.3.0~git9a2b374+
 fastest open-stack Mesa (see *Phase D result*).** Before that: `keep/` holds kernel `7.4.0-rc1-2`, firmware `-2`, Mesa rev 5 (first
 stable) and **Mesa rev 10 (fastest: patches 0001-0005 + 0007, no-robust in env.sh)**.
 
-## Performance tuning (2026-12-01): HL2 22 → 41.5 fps ✅
+## Performance tuning (2026-12-01): HL2 22 → 44.8 fps ✅
 
 Same game settings throughout: HL2 ToGL build, `-fullscreen -w 1280 -h 720`, `mat_picmip 0`,
 `mat_hdr_level 0`, KDE Plasma session with the desktop at 1920x1080 (the default after a reboot).
@@ -403,6 +403,7 @@ Same game settings throughout: HL2 ToGL build, `-fullscreen -w 1280 -h 720`, `ma
 | Mesa **ayie-8**: fork patch 0385 (`patches-git9a2b374/0008`) | DITR/DITRP with `sched_ctrl = wdf` instead of a 4-group fence + wdf after every varying iteration (vendor encoding) | – | 16.27 (+2.0%) |
 | Mesa **ayie-10**: fork patch 0384 (`0009`) | all varying iterations of a shader in one DITR | ~31 ² | 16.34 |
 | Mesa **ayie-12**: `0010` + `0011` (ours) | **direct scanout**: window/swapchain buffers allocated on the display controller, so kwin no longer copies every frame | **41.5** | **18.44** (+12.9%) |
+| Mesa **ayie-15**: `0012` (zink) + `0013` (pco) (ours) | versions a single descriptor check at draw time too (the present blit 1280x720 → 1920x1080 lost its inline null-descriptor test: 6.9 → 5.2 ms per frame); zink: a blit with an inactive render condition counts as a whole-resource blit | **44.8** | **19.12** (+3.7%) |
 
 ¹ measured with `mat_picmip 2` left in `config.cfg` by an earlier test; with the original `mat_picmip 0`
 the same build gives 15.95 (timedemo). ² noisy, see above.
@@ -436,13 +437,18 @@ Tried, **no gain** (kept out, or on branch `night-experiments` in `mesa/mesa-git
 | `ZINK_INLINE_UNIFORMS=1` | in-game 30.0 → 27.8 (more shader variants) |
 | fork patch 0386 (fold selects into the producing ALU group) | 16.27 → 16.21 |
 | `PVR_DEBUG=nofbc` (TFBC off) | 41.52 vs 41.57: not bandwidth bound |
+| `PVR_DEBUG=notexchecks` | 34.2 (worse: it also turns off the draw-time checks, so every shader gets inline checks) |
+| `sampler2DViewOf3D` off, 2D samples stay 2D instead of 3D with a z slice (branch `night-experiments`) | 44.79 → 44.34: blit 5.2 → 4.8 ms but scene pass 2 10.6 → 11.2 ms |
+| `+mat_postprocess_enable 0` / `+mat_colorcorrection 0` (only to find the passes) | no change |
 | `mat_picmip 2` vs 0 | ~3% (not a driver change, back at 0) |
 
-Where the GPU time goes now (firmware trace, `pvr_fw/trace_mask` = 0x2, ~39 fps part): per frame
-three 3D (fragment) jobs of ~4.4 + 7.0 + 10.6 ms = 22 ms, the 720p → 1080p upscale blit (TQ) 1.1 ms,
-TA 1.6 ms in parallel; the 3D pipe is ~90% busy. The scene is rendered in two passes with a full
-depth + colour store/load in between (most likely Source's framebuffer copy for refraction
-materials) and a third colour-only pass. Fragment shaders: of all instruction groups ~25% is float
+Where the GPU time goes now (firmware trace, `pvr_fw/trace_mask` = 0x2; pairs of `Kick 3D` /
+`3D finished`, grouped by render target dataset): per frame (ayie-15) scene pass 1 (opaque world,
+16 draws, depth clear) 4.4 ms, scene pass 2 (13 draws, depth loaded: 8 translucent + 4
+punch-through draws with blending in the shader, no hidden surface removal for those) 10.6 ms, the
+ToGL present blit 1280x720 → 1920x1080 (one draw, u_blitter) 5.2 ms, one transfer (TQ) job 1.1 ms,
+TA ~1.6 ms in parallel. Identified with debug prints of zink render pass ends (draw count, blit,
+size) and of pvr draws (FS instruction groups, ISP pass type). Fragment shaders: of all instruction groups ~25% is float
 math; per-draw descriptor checks are already versioned out by the fork; most remaining overhead is
 moves at if/else joins and select/compare groups (see *Progress log*, 2026-12-01).
 
