@@ -5,7 +5,7 @@
 # durations (drm_sched_job_run -> drm_sched_job_done) over 2 s of the run, sorted, in ms.
 # Note: the KMS page flips fail (ENOSPC), so nothing is shown on screen; measurement only.
 set -euo pipefail
-BOARD=${BOARD:-opvolger@192.168.2.33}
+BOARD=${BOARD:-opvolger@192.168.2.23}
 LABEL=${1:?label}; SECS=${2:-150}; shift 2 || true
 ARGS="$*"
 ssh -n "$BOARD" "sudo pkill -x hl2_launcher; sleep 2; cd ~/games/hl2-source-togl && sudo rm -rf /tmp/hud-$LABEL && sudo mkdir -p /tmp/hud-$LABEL &&

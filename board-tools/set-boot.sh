@@ -11,7 +11,7 @@
 # Recovery when a kernel hangs: power-cycle, interrupt U-Boot (board-tools/catch.py), and
 # type the load/booti lines of the stock kernel by hand (see the plan document).
 set -euo pipefail
-BOARD=${BOARD:-opvolger@192.168.2.33}
+BOARD=${BOARD:-opvolger@192.168.2.23}
 DTB=starfive/jh7110-starfive-visionfive-2-v1.3b.dtb
 ARGS=${BOOTARGS:-root=/dev/mmcblk0p1 rw rootwait}
 

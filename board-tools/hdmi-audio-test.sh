@@ -7,7 +7,7 @@
 # frequency of both channels; PASS when the dominant frequency is within 2% of the tone.
 # Recording: logs/hdmi-audio-<freq>-<rate>.wav
 set -euo pipefail
-BOARD=${BOARD:-opvolger@192.168.2.33}
+BOARD=${BOARD:-opvolger@192.168.2.23}
 FREQ=${1:-1000}; RATE=${2:-48000}; SECS=${3:-6}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WAV=$ROOT/logs/hdmi-audio-$FREQ-$RATE.wav

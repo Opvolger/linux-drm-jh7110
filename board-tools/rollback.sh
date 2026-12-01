@@ -15,7 +15,7 @@
 # Not removed (harmless, remove by hand if wanted): the test tools (libdrm-tests drm-info kmscube
 # fastfetch mesa-utils vulkan-tools libcap2-bin) and ~/games/hl2-source-togl.
 set -euo pipefail
-BOARD=${BOARD:-opvolger@192.168.2.33}
+BOARD=${BOARD:-opvolger@192.168.2.23}
 STOCK=6.12.74+deb13+1-riscv64
 DO=${1:-}
 
