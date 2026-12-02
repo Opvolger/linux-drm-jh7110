@@ -12,7 +12,9 @@ Picking up the HL2 performance work later? Start here.
 **What is installed on the board** (192.168.2.23): kernel `7.4.0-rc1-5` (patches up to 0044),
 `mesa-jh7110 26.3.0~git9a2b374+ayie-32` (patches up to 0017), patched kwin rev 1, HL2
 `config.cfg` with `mat_queue_mode 2` (old: `~/hl2-config.cfg.mqm0`), no `powerdevilrc`. Older Mesa
-debs for rollback in `~/debs` (ayie-5/10/15/18/30/32; ayie-33/34 are debug builds, don't use).
+debs for rollback in `~/debs` (ayie-5/10/15/18/30/32, kernel rev 4/5, kwin). Disk cleanup
+2026-12-02 (disk was 100% full): experiment debs, old measurement logs, apt cache, journal (vacuumed
+to 300 MB) and the trash removed → 11 GB free.
 
 **Numbers to beat** (`DEMO=new_demo ~/hl2-td.sh ""`, warm pipeline cache = 2nd/3rd run after
 installing a new Mesa): `new_demo` **15.24 fps**, p99 frame time 196 ms; `bench` 21.76 fps (with
